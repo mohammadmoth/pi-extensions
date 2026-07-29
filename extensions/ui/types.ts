@@ -1,3 +1,5 @@
+import type { CodexUsageWindow } from "./codexUsage.ts";
+
 export type KeybindingsManager = any;
 
 export type UiTheme = {
@@ -21,7 +23,7 @@ export type HeaderState = {
   getSessionName?: () => string | undefined;
   contextTokens?: number;
   contextWindow?: number;
-  chatGptWeeklyUsedPercent?: number;
+  codexUsageWindows?: CodexUsageWindow[];
   chatGptUsageProvider?: string;
 };
 

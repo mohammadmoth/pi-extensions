@@ -85,3 +85,16 @@ Optional `~/.pi/memory/config.json`:
   writes go through pi's file-mutation queue.
 - The background reviewer uses your default provider/model and respects
   `--no-session`, so it never pollutes the session list.
+
+## Loading and verification
+
+Entry point: `extensions/memory/index.ts`. Memory files can contain personal or project-specific context; do not commit or expose `~/.pi/memory/` unless that content has been reviewed.
+
+There is no focused automated test script in this directory. Smoke-load the module with:
+
+```bash
+PI_OFFLINE=1 pi --mode rpc --no-session --no-extensions \
+  -e extensions/memory/index.ts </dev/null
+```
+
+For a manual check, use `/memory status`, add/replace/remove a non-sensitive test entry, run `/memory reload`, and confirm capacity and duplicate protections. Use `/reload` after source changes; use `/memory reload` when only the memory files changed.

@@ -1,11 +1,15 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  formatCodexWindowDuration,
+  formatTimeUntilReset,
+  parseCodexUsageWindows,
+} from "./codexUsage.ts";
 import { notifyEditors } from "./editorRegistry.ts";
 import { color, ratioProgressBar } from "./formatting.ts";
 import { isOpenAICodexProvider } from "./providers.ts";
 import { state } from "./state.ts";
 
 const CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-const WEEK_SECONDS = 7 * 24 * 60 * 60;
 const OPENAI_AUTH_CLAIM = "https://api.openai.com/auth";
 const USAGE_REFRESH_THROTTLE_MS = 30 * 1000;
 
@@ -42,65 +46,50 @@ function usageLimitColor(percent: number | undefined): string {
   return "muted";
 }
 
-export function chatGptWeeklyLimitLabel(): string | undefined {
+export function codexUsageLabel(): string | undefined {
   if (!isOpenAICodexProvider(state.provider)) return undefined;
 
-  const usedPercent = state.chatGptWeeklyUsedPercent;
-  const percentText =
-    usedPercent === undefined
-      ? "?%"
-      : `${Math.round(clampPercent(usedPercent))}%`;
-  const ratio = usedPercent === undefined ? 0 : clampPercent(usedPercent) / 100;
+  const windows = state.codexUsageWindows;
+  if (!windows?.length) {
+    return [
+      color("warning", "Codex "),
+      color("muted", "?%"),
+      " ",
+      ratioProgressBar(0),
+    ].join("");
+  }
 
-  return [
-    color("warning", "󰓅 "),
-    color(usageLimitColor(usedPercent), percentText),
-    " ",
-    ratioProgressBar(ratio),
-  ].join("");
+  return windows
+    .map((window) => {
+      const usedPercent = clampPercent(window.usedPercent);
+      return [
+        color("warning", `${formatCodexWindowDuration(window.windowSeconds)} `),
+        color(usageLimitColor(usedPercent), `${Math.round(usedPercent)}%`),
+        " ",
+        ratioProgressBar(usedPercent / 100),
+        window.resetAtMs === undefined
+          ? ""
+          : color("muted", ` resets ${formatTimeUntilReset(window.resetAtMs)}`),
+      ].join("");
+    })
+    .join(color("muted", " · "));
 }
 
-function normalizeUsageWindow(
-  value: unknown,
-): { usedPercent: number; windowSeconds: number } | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const record = value as Record<string, unknown>;
-  const usedPercent =
-    typeof record.used_percent === "number" ? record.used_percent : undefined;
-  const windowSeconds =
-    typeof record.limit_window_seconds === "number"
-      ? record.limit_window_seconds
-      : undefined;
-  if (usedPercent === undefined || windowSeconds === undefined)
-    return undefined;
-  return { usedPercent, windowSeconds };
-}
-
-function extractWeeklyUsedPercent(data: unknown): number | undefined {
-  if (!data || typeof data !== "object") return undefined;
-  const rateLimit = (data as Record<string, any>).rate_limit;
-  if (!rateLimit || typeof rateLimit !== "object") return undefined;
-
-  const windows = [
-    normalizeUsageWindow(rateLimit.primary_window),
-    normalizeUsageWindow(rateLimit.secondary_window),
-  ].filter(Boolean) as { usedPercent: number; windowSeconds: number }[];
-
-  return windows.find(
-    (window) => Math.abs(window.windowSeconds - WEEK_SECONDS) <= 120,
-  )?.usedPercent;
+function clearUsageWindows(): void {
+  state.codexUsageWindows = undefined;
 }
 
 export async function refreshChatGptUsage(
   ctx: ExtensionContext,
   options: { force?: boolean } = {},
 ): Promise<void> {
-  const provider = ctx.model?.provider;
+  const model = ctx.model;
+  const provider = model?.provider;
 
-  if (!isOpenAICodexProvider(provider)) {
+  if (!model || !isOpenAICodexProvider(provider)) {
     usageRequestId++;
     usageLastRefreshStartedAt = 0;
-    state.chatGptWeeklyUsedPercent = undefined;
+    clearUsageWindows();
     state.chatGptUsageProvider = undefined;
     notifyEditors();
     return;
@@ -108,7 +97,7 @@ export async function refreshChatGptUsage(
 
   const providerChanged = state.chatGptUsageProvider !== provider;
   if (providerChanged) {
-    state.chatGptWeeklyUsedPercent = undefined;
+    clearUsageWindows();
     state.chatGptUsageProvider = provider;
     notifyEditors();
   }
@@ -126,12 +115,10 @@ export async function refreshChatGptUsage(
   const requestId = ++usageRequestId;
 
   try {
-    const auth = await (ctx.modelRegistry as any).getApiKeyAndHeaders(
-      ctx.model,
-    );
+    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
     if (requestId !== usageRequestId) return;
-    if (!auth?.ok || !auth.apiKey) {
-      state.chatGptWeeklyUsedPercent = undefined;
+    if (!auth.ok || !auth.apiKey) {
+      clearUsageWindows();
       notifyEditors();
       return;
     }
@@ -148,12 +135,16 @@ export async function refreshChatGptUsage(
     });
     if (requestId !== usageRequestId) return;
 
-    state.chatGptWeeklyUsedPercent = response.ok
-      ? extractWeeklyUsedPercent(await response.json())
-      : undefined;
+    if (!response.ok) {
+      clearUsageWindows();
+    } else {
+      const data = await response.json();
+      if (requestId !== usageRequestId) return;
+      state.codexUsageWindows = parseCodexUsageWindows(data);
+    }
   } catch {
     if (requestId !== usageRequestId) return;
-    state.chatGptWeeklyUsedPercent = undefined;
+    clearUsageWindows();
   }
 
   notifyEditors();
@@ -162,6 +153,6 @@ export async function refreshChatGptUsage(
 export function resetChatGptUsage(): void {
   usageRequestId++;
   usageLastRefreshStartedAt = 0;
-  state.chatGptWeeklyUsedPercent = undefined;
+  clearUsageWindows();
   state.chatGptUsageProvider = undefined;
 }

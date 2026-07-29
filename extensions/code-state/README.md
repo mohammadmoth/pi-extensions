@@ -33,3 +33,16 @@ Legacy stores under `~/.pi/agent/snapshots/` are moved into the new location on 
 - Whole-turn net snapshots only; individual tool calls are not separately attributed.
 - Pi's extension API does not replace the built-in `/tree` selector or editor population. This extension uses the post-navigation `session_tree` hook, which is why the restore-code prompt appears after Pi's own branch-summary flow.
 - Gitignored files are not snapshotted. Local `.git/info/exclude` is copied into the isolated snapshot repo's excludes.
+
+## Loading, safety, and verification
+
+Entry point: `extensions/code-state/index.ts`. The isolated snapshot repository can contain copies of unignored worktree content, so protect `~/.pi/snapshots/` like the source repository and do not publish it as a build artifact.
+
+There is no focused automated test script in this directory. Smoke-load the module without extension discovery:
+
+```bash
+PI_OFFLINE=1 pi --mode rpc --no-session --no-extensions \
+  -e extensions/code-state/index.ts </dev/null
+```
+
+For an end-to-end check, use a disposable Git worktree: make tracked and untracked changes across two prompts, exercise `/undo`, `/redo`, `/tree`, conflict skipping, and `--force`, then verify both the files and selected conversation branch. Run `/reload` after source changes.

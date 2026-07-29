@@ -2,6 +2,16 @@
 
 This is Pi's single collaboration-manager entry point. Its canonical contract follows Codex multi-agent v2 through a session-root broker; process-local managers own direct RPC pipes only, never tree identity or routing authority.
 
+## Quick start
+
+- Use `spawn_agent` for bounded asynchronous work and retain the returned task name for reuse.
+- Use `send_message` for an active agent, or `followup_task` to wake an idle reusable agent.
+- Use `wait_agent`, `list_agents`, and `interrupt_agent` to coordinate the live tree.
+- Use `delegate` only for a blocking disposable one-shot task.
+- Open the local agents panel with `/agents` or the configured shortcut (default `Alt+S`).
+
+The entry point is `extensions/subagents/index.ts`; nested `runtime/`, `tools/`, `render/`, `ui/`, `summaries/`, and `bin/` directories are internal modules, not separately loaded extensions. All agents share the current filesystem, so parallel writers require disjoint paths or worktrees.
+
 ## Canonical tools
 
 - `spawn_agent`: asynchronously starts a persistent, reusable agent. `task_name` becomes a canonical path beneath the caller; `fork_turns` is omitted/`all`, `none`, or a positive integer string.
@@ -101,3 +111,5 @@ extensions/subagents/tests/run-tests.sh
 extensions/subagents/tests/run-nested-env-regression.sh
 bun build extensions/subagents/index.ts --target=node --packages=external --outfile=/tmp/subagents-v2-build.js
 ```
+
+Run `/reload` after source or settings changes. Reload/session replacement creates a fresh runtime registry, so old live handles are not reusable. The nested-environment regression requires the platform isolation facilities described above and may fail closed when delegated cgroup or bubblewrap support is unavailable.
