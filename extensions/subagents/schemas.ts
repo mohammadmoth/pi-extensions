@@ -146,32 +146,31 @@ const WaitDelaySeconds = Type.Integer({
     "Standalone clock delay in seconds (1 to 3,600). It does not select, poll, or wait for agents.",
 });
 
-/** Agent selection and clock delay are distinct, mutually exclusive modes. */
-export const WaitAgentParams = Type.Union([
-  Type.Object(
-    {
-      target: Type.String({
+/**
+ * Agent selection and clock delay are distinct, mutually exclusive modes.
+ * Modeled as a single object with optional keys (rather than a Union) so the
+ * top-level tool schema carries `type: "object"`, which strict providers
+ * (e.g. Kimi) require. Mutual exclusivity is enforced at runtime by
+ * parseWaitAgentInput below.
+ */
+export const WaitAgentParams = Type.Object(
+  {
+    target: Type.Optional(
+      Type.String({
         minLength: 1,
         description:
           "Wait indefinitely for one same-tree non-self agent (opaque IDs are accepted as compatibility aliases).",
       }),
-    },
-    strict,
-  ),
-  Type.Object(
-    {
-      all: Type.Literal(true, {
+    ),
+    all: Type.Optional(
+      Type.Literal(true, {
         description: "Wait indefinitely for all snapshotted nonterminal descendants.",
       }),
-    },
-    strict,
-  ),
-  Type.Object(
-    { seconds: WaitDelaySeconds },
-    strict,
-  ),
-  Type.Object({}, strict),
-]);
+    ),
+    seconds: Type.Optional(WaitDelaySeconds),
+  },
+  strict,
+);
 
 export const ListAgentsParams = Type.Object(
   {
