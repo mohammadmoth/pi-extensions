@@ -5,14 +5,18 @@ Runs strict YAML-defined, sequential multi-phase workflows. Each phase executes 
 ## Usage
 
 ```text
-/workflow                         list discovered workflows
-/workflow <id> <task>             run a workflow
+/workflow                                  list discovered workflows
+/workflow <id> <task>                      run a workflow
+/workflow runs                             list durable runs
+/workflow inspect <runId>                  inspect a checkpoint
+/workflow resume <runId> --retry --ack-side-effects [--from <phase>]
 ```
 
 The `workflow_run` tool exposes the same operation to the model:
 
 ```text
 workflow_run { workflow: "id", input: "task" }
+workflow_resume { runId: "…", retry: true, ackSideEffects: true, fromPhase: "implement" }
 ```
 
 In TUI mode, a missing task opens an editor. Headless invocations require an explicit task.
@@ -28,6 +32,21 @@ A trusted project workflow ID shadows the global ID. Untrusted project definitio
 
 Start with [`pipeline.example.yaml`](pipeline.example.yaml). Filenames and phase IDs use lowercase letters, numbers, and hyphens.
 
+```yaml
+description: Typed implementation workflow
+defaults:
+  thinking: medium
+phases:
+  - id: implement
+    prompt: "Implement {{input}}"
+    # Omitted skills selects a deterministic relevant subset automatically.
+  - id: document
+    prompt: "Document {{phase.implement.output}}"
+    skills: [docs]
+```
+
+`defaults` and phases accept exact `provider/model`, native `thinking`, `tools`, and optional Skill-name arrays. Precedence is phase → defaults → captured parent. Omitted Skills select automatically from Pi-admitted metadata; `skills: []` loads none; explicit names are exact trusted restrictions. Duplicates deduplicate and missing, ambiguous, untrusted, unloadable, or startup-mismatched resources fail before prompting.
+
 ## Workflow model
 
 A workflow defines:
@@ -39,7 +58,7 @@ A workflow defines:
 
 Templates include `{{input}}` and prior-phase fields such as `{{phase.plan.output}}`, `{{phase.verify.status}}`, `{{phase.verify.report}}`, `{{phase.verify.json}}`, and nested data. Add `?` for optional references.
 
-Phases run sequentially; this is not a parallel DAG executor. Parent model/tools/thinking are inherited unless a phase overrides them. Only one workflow may run at a time. Abort is monotonic, transitions are bounded, and retained state supports interrupted-run reporting/recovery.
+Phases run sequentially; this is not a parallel DAG executor. Only one workflow may run at a time. Abort is monotonic and transitions are bounded. Versioned checkpoints, hash-pinned output references, bounded events, and ownership locks are stored privately under `~/.pi/agent/workflows/runs/<runId>/`. Each execution writes immutable `phases/<id>/attempt-<n>/` result/output records. A checkpoint after raw completion lets resume finish validation without prompting the phase again; referenced artifacts are size- and SHA-256-verified before use. Resume refuses definition changes, corrupt artifacts, and completed runs. Interrupted/failed retries require explicit side-effect acknowledgment and are at-least-once: external actions may repeat. `--from <phase>` reruns that phase and later phases while preserving and marking prior attempt history as superseded.
 
 ## TUI controls
 
@@ -55,7 +74,7 @@ Child sessions may persist when the parent session persists; ephemeral parents k
 
 ## Security and limitations
 
-Project trust, configured tool names, and prompts are not a sandbox. A phase with mutation-capable tools can change files, and all phase processes run with the user's OS permissions. Use an isolated worktree/container for an enforceable boundary. Review trusted project workflow files before running them.
+Project trust, configured tool names, prompts, and Skills are not a sandbox. A phase with mutation-capable tools can change files, and all phase processes run with the user's OS permissions. Skill selection grants neither tools nor OS permissions. Child environments use a narrow allowlist; custom providers may require explicit supported credential configuration. Persistence resolves each path component without following symlinks and performs writes through anchored directory descriptors; platforms without descriptor-relative filesystem access fail closed. Use an isolated worktree/container for an enforceable boundary. Review trusted project workflow files before running them. Native model/thinking and `--no-skills`/`--skill` verification is tested against Pi 0.82.1.
 
 ## Install, test, and deploy
 

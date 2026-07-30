@@ -27,6 +27,7 @@ import {
 	type WorkflowStatus,
 	type WorkflowStructuredOutputConfig,
 } from "./schema.ts";
+import { trustedSkillCatalog, type SkillMetadata } from "./skill-selector.ts";
 import {
 	WorkflowRunError,
 	WorkflowRunner,
@@ -41,6 +42,7 @@ interface WorkflowPanelDetails {
 }
 
 let cachedDiscovery: WorkflowDiscovery = { workflows: [], diagnostics: [] };
+let cachedTrustedSkills: SkillMetadata[] = [];
 let lastPhaseNavigation: { key: "left" | "right"; at: number } | undefined;
 
 function truncatePlain(text: string, max: number): string {
@@ -379,6 +381,9 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 		return;
 	}
 	let unsubscribeInput: (() => void) | undefined;
+	pi.on("before_agent_start", (event, ctx) => {
+		cachedTrustedSkills = trustedSkillCatalog((event.systemPromptOptions.skills ?? []) as any[], ctx.isProjectTrusted());
+	});
 	let runner!: WorkflowRunner;
 	runner = new WorkflowRunner(pi, { onStateChanged: (ctx, state) => setStatusForRender(ctx, runner, state) });
 
@@ -405,6 +410,35 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 				pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: workflowListMarkdown(cachedDiscovery), display: true }, { triggerTurn: false });
 				return;
 			}
+			if (parsed.id === "runs") {
+				const lines = runner.listDurableRuns().map((item) => item.checkpoint ? `- ${item.runId}: ${item.checkpoint.workflowId} (${item.checkpoint.status})` : `- ${item.runId}: ERROR ${item.error}`);
+				pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: lines.length ? lines.join("\n") : "No durable workflow runs.", display: true }, { triggerTurn: false });
+				return;
+			}
+			if (parsed.id === "inspect") {
+				try { const checkpoint = runner.inspectRun(parsed.task ?? ""); const attempts = checkpoint.state.phases.filter((phase) => phase.id !== "report").flatMap((phase) => (phase.attempts ?? []).map((attempt) => `- ${phase.id} attempt ${attempt.attempt}: ${attempt.status}${attempt.supersededAt ? ` (superseded by ${attempt.supersededBy})` : ""}${attempt.sessionFile ? ` — ${attempt.sessionFile}` : ""}`)); pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: `# Workflow run ${checkpoint.runId}\n\nWorkflow: ${checkpoint.workflowId}\nStatus: ${checkpoint.status}\nCurrent phase: ${checkpoint.currentPhaseId ?? "none"}\nTransitions: ${checkpoint.transitionCount}\nDefinition: ${checkpoint.definitionPath}\n\n## Attempts\n${attempts.join("\n") || "None"}`, display: true }, { triggerTurn: false }); }
+				catch (error) { pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: error instanceof Error ? error.message : String(error), display: true }, { triggerTurn: false }); }
+				return;
+			}
+			if (parsed.id === "resume") {
+				const parts = (parsed.task ?? "").split(/\s+/).filter(Boolean);
+				const runId = parts.shift();
+				try {
+					if (!runId) throw new Error("Usage: /workflow resume <runId> --retry --ack-side-effects [--from <phase>]");
+					let fromPhase: string | undefined;
+					for (let index = 0; index < parts.length; index++) {
+						const flag = parts[index];
+						if (flag === "--retry" || flag === "--ack-side-effects") continue;
+						if (flag === "--from" && parts[index + 1] && !parts[index + 1]!.startsWith("--")) { fromPhase = parts[++index]; continue; }
+						throw new Error(`Unknown or incomplete workflow resume option: ${flag}`);
+					}
+					const checkpoint = runner.inspectRun(runId);
+					const workflow = findWorkflow(checkpoint.workflowId, cachedDiscovery);
+					const commandSkills = (ctx as any).getSystemPromptOptions?.().skills as any[] | undefined;
+					await runner.resume({ runId, workflow, ctx, retry: parts.includes("--retry"), ackSideEffects: parts.includes("--ack-side-effects"), fromPhase, trustedSkills: commandSkills ? trustedSkillCatalog(commandSkills, ctx.isProjectTrusted()) : cachedTrustedSkills, displayPanel: true });
+				} catch (error) { pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: error instanceof Error ? error.message : String(error), display: true }, { triggerTurn: false }); }
+				return;
+			}
 			let workflow: WorkflowDefinition;
 			try { workflow = findWorkflow(parsed.id, cachedDiscovery); }
 			catch (error) {
@@ -422,7 +456,9 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 			}
 			try {
 				const cleanTask = task.trim();
-				const state = await runner.run({ workflow, input: cleanTask, ctx, displayPanel: true, recordCommandContext: ctx.mode === "tui" });
+				const commandSkills = (ctx as any).getSystemPromptOptions?.().skills as any[] | undefined;
+				const trustedSkills = commandSkills ? trustedSkillCatalog(commandSkills, ctx.isProjectTrusted()) : cachedTrustedSkills;
+				const state = await runner.run({ workflow, input: cleanTask, ctx, trustedSkills, displayPanel: true, recordCommandContext: ctx.mode === "tui" });
 				if (ctx.mode !== "tui") pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: capParentText(`Workflow task:\n${cleanTask}\n\n${state.report ?? buildReport(state)}`), display: true }, { triggerTurn: false });
 			} catch (error) {
 				pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: error instanceof Error ? error.message : String(error), display: true }, { triggerTurn: false });
@@ -452,7 +488,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 			async execute(_toolCallId, params, signal, onUpdate, toolCtx) {
 				const discovery = discoverWorkflows(toolCtx.cwd, toolCtx.isProjectTrusted());
 				const workflow = findWorkflow(params.workflow, discovery);
-				const state = await runner.run({ workflow, input: params.input, ctx: toolCtx, signal, onUpdate, displayPanel: false });
+				const state = await runner.run({ workflow, input: params.input, ctx: toolCtx, trustedSkills: cachedTrustedSkills, signal, onUpdate, displayPanel: false });
 				if (state.status !== "succeeded") throw new WorkflowRunError(workflowFailureMessage(state), state);
 				return { content: [{ type: "text", text: state.report ?? buildReport(state) }], details: snapshotRunState(state, false) };
 			},
@@ -464,6 +500,25 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 				if (state) return { render: (width: number) => renderWorkflowPanel(state, width, theme, runner.focusedRunId), invalidate: () => undefined };
 				const text = sanitizeTerminalText(result.content.find((part) => part.type === "text")?.text ?? "");
 				return new Markdown(options.expanded ? text : text.split("\n").slice(0, 16).join("\n"), 0, 0, getMarkdownTheme());
+			},
+		});
+		pi.registerTool({
+			name: "workflow_resume",
+			label: "Workflow Resume",
+			description: "Resume a durable interrupted or failed workflow run, optionally rerunning from a named phase. Retry acknowledgment is mandatory because phase side effects may repeat.",
+			parameters: Type.Object({
+				runId: Type.String({ minLength: 1 }),
+				retry: Type.Literal(true),
+				ackSideEffects: Type.Literal(true),
+				fromPhase: Type.Optional(Type.String({ minLength: 1, pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" })),
+			}, { additionalProperties: false }),
+			async execute(_toolCallId, params, signal, onUpdate, toolCtx) {
+				const checkpoint = runner.inspectRun(params.runId);
+				const discovery = discoverWorkflows(toolCtx.cwd, toolCtx.isProjectTrusted());
+				const workflow = findWorkflow(checkpoint.workflowId, discovery);
+				const state = await runner.resume({ runId: params.runId, workflow, ctx: toolCtx, retry: params.retry, ackSideEffects: params.ackSideEffects, fromPhase: params.fromPhase, trustedSkills: cachedTrustedSkills, signal, onUpdate, displayPanel: false });
+				if (state.status !== "succeeded") throw new WorkflowRunError(workflowFailureMessage(state), state);
+				return { content: [{ type: "text", text: state.report ?? buildReport(state) }], details: snapshotRunState(state, false) };
 			},
 		});
 	});

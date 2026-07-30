@@ -8,11 +8,12 @@ import type {
   DelegateDetails,
 } from "../types.ts";
 import type { SubagentRuntimeState } from "./state.ts";
+import type { RequestedAgentConfiguration } from "../model-config.ts";
 
 /** Legacy public adapter backed by the same persistent-RPC collaboration manager. */
 export async function spawnDelegate(
   state: SubagentRuntimeState,
-  params: { title?: string; task: string; context?: ContextMode },
+  params: { title?: string; task: string; context?: ContextMode } & RequestedAgentConfiguration,
   signal: AbortSignal | undefined,
   onUpdate: AgentToolUpdateCallback<DelegateDetails> | undefined,
   ctx: ExtensionContext,

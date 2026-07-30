@@ -296,7 +296,10 @@ describe("strict hidden-metadata schemas", () => {
     expect(Object.keys(SpawnAgentParams.properties).sort()).toEqual([
       "fork_turns",
       "message",
+      "model",
+      "skills",
       "task_name",
+      "thinking",
     ]);
     expect(
       Value.Check(SpawnAgentParams, {
@@ -313,7 +316,6 @@ describe("strict hidden-metadata schemas", () => {
     ).toBe(false);
     for (const metadata of [
       { agent_type: "worker" },
-      { model: "provider/model" },
       { reasoning_effort: "high" },
       { service_tier: "priority" },
       { nickname: "worker" },

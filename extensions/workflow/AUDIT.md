@@ -1,5 +1,7 @@
 # Workflow Audit and Delivery Record
 
+> Current repository note: the schema now supports defaults and optional Skills, but the external `/home/h4ni0/.pi/workflow-ui` configurator source is not present in this checkout. Configurator parity/regeneration is therefore unverified and remains a separate release gate; historical claims below are not evidence of parity for the new schema.
+
 ## Status vocabulary
 
 - **Observed** — established by source/document review or a recorded verification run.

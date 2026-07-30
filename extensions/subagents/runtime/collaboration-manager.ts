@@ -92,7 +92,11 @@ import {
   validateAgentSegment,
 } from "./agent-path.ts";
 import { writeAgentMetadata, writeTurnArtifacts } from "./persistence.ts";
+import { appendAgentEvent } from "./event-log.ts";
+import { createSubagentExecutionContext, parseExecutionContext, serializeExecutionContext } from "./execution-context.ts";
 import { isTurnLifecycleEvent } from "./lifecycle-protocol.ts";
+import { assertEffectiveConfiguration, resolveAgentConfiguration, type RequestedAgentConfiguration } from "../model-config.ts";
+import { assertLoadedSkills, assertSkillFiles, selectSkills } from "../skill-selector.ts";
 import {
   RootTreeBroker,
   type BrokerConnectionGrant,
@@ -232,7 +236,20 @@ export class CollaborationManager {
             if (!record.reusable || record.turnState !== "idle")
               throw new Error(`Agent ${record.agentName} cannot accept an idle follow-up`);
           }
-          return {};
+          if (record.skillSelection?.mode !== "automatic") return {};
+          const task = requireNonEmptyString(dispatch.payload?.task, "follow-up task");
+          const next = selectSkills(this.state.trustedSkills, task, undefined);
+          assertSkillFiles(next.selected);
+          const currentIds = record.skillSelection.selected.map((skill) => `${skill.name}\0${skill.filePath}`).sort();
+          const nextIds = next.selected.map((skill) => `${skill.name}\0${skill.filePath}`).sort();
+          if (currentIds.length === nextIds.length && currentIds.every((id, index) => id === nextIds[index])) return {};
+          const previousSkills = record.skillSelection.selected.map((skill) => skill.name);
+          record.skillSelection = next;
+          record.effectiveSkills = undefined;
+          appendAgentEvent(record, "skill-selection-changed", { previousSkills, selectedSkills: next.selected.map((skill) => skill.name) });
+          this.tryWriteAgentMetadata(record);
+          this.persistState();
+          return { reconfigure: true };
         });
       }
       case "interrupt": {
@@ -384,6 +401,14 @@ export class CollaborationManager {
             throw error;
           }
         } else {
+          const newTask = fresh.find((item) => item.kind === "NEW_TASK")?.message;
+          if (newTask && record.skillSelection?.mode === "automatic") {
+            const next = selectSkills(this.state.trustedSkills, newTask, undefined);
+            const currentIds = record.skillSelection.selected.map((skill) => `${skill.name}\0${skill.filePath}`).sort();
+            const nextIds = next.selected.map((skill) => `${skill.name}\0${skill.filePath}`).sort();
+            if (currentIds.length !== nextIds.length || currentIds.some((id, index) => id !== nextIds[index]))
+              appendAgentEvent(record, "skill-selection-deferred", { selectedSkills: currentIds.map((id) => id.split("\0", 1)[0]), deferredSkills: next.selected.map((skill) => skill.name) });
+          }
           try {
             await record.client!.steer(content);
           } catch (error) {
@@ -523,6 +548,17 @@ export class CollaborationManager {
     record.committed = true;
     record.status = previous.status;
     record.finalOutput = previous.finalOutput;
+    record.requestedModel = previous.requestedModel;
+    record.requestedThinking = previous.requestedThinking;
+    record.intendedModel = previous.intendedModel;
+    record.intendedThinking = previous.intendedThinking;
+    record.requestedSkills = previous.requestedSkills;
+    record.skillSelection = previous.skillSelection;
+    record.effectiveSkills = previous.effectiveSkills;
+    record.traceId = previous.traceId;
+    record.nodeId = previous.nodeId;
+    record.parentNodeId = previous.parentNodeId;
+    record.executionContext = previous.executionContext;
     record.sessionFile = previous.sessionFile;
     record.forkSessionFile = previous.forkSessionFile;
     record.events = [...previous.events];
@@ -548,9 +584,10 @@ export class CollaborationManager {
       const session = record.sessionFile ?? record.forkSessionFile;
       if (session) args.push("--session", session);
       else args.push("--no-session");
-      if (ctx.model) args.push("--model", `${ctx.model.provider}/${ctx.model.id}`);
-      const thinking = this.state.pi.getThinkingLevel?.();
-      if (thinking) args.push("--thinking", thinking);
+      if (record.intendedModel) args.push("--model", record.intendedModel);
+      if (record.intendedThinking) args.push("--thinking", record.intendedThinking);
+      args.push("--no-skills");
+      for (const skill of record.skillSelection?.selected ?? []) args.push("--skill", skill.filePath);
       const invocation = getPiInvocation(args, this.state.invocationBase);
       const environment = buildChildBrokerEnvironment({
         identity: {
@@ -574,6 +611,7 @@ export class CollaborationManager {
           ...environment,
           PI_SUBAGENT_LABEL: record.generatedLabel,
           PI_SUBAGENT_ACTIVE_TOOLS: JSON.stringify(sources.childTools),
+          ...(record.executionContext ? { PI_EXECUTION_CONTEXT: serializeExecutionContext(record.executionContext) } : {}),
         },
         envAllowlist: this.state.settings.childEnvAllowlist,
         startupTimeoutMs: this.state.settings.rpcStartupTimeoutMs,
@@ -598,7 +636,13 @@ export class CollaborationManager {
       record.brokerCapability = undefined;
       record.brokerResident = true;
       record.startup = Promise.resolve();
-      this.applyChildState(record, await client.getState());
+      const childState = await client.getState();
+      assertEffectiveConfiguration({ model: record.intendedModel, thinking: record.intendedThinking }, childState);
+      if (record.skillSelection) {
+        assertLoadedSkills(record.skillSelection, await client.getCommands());
+        record.effectiveSkills = [...record.skillSelection.selected];
+      }
+      this.applyChildState(record, childState);
       await client.setSessionName(record.generatedLabel).catch(() => undefined);
       this.persistState();
       updateStatus(this.state);
@@ -708,6 +752,9 @@ export class CollaborationManager {
     const taskName = validateTaskName(params.task_name);
     const message = requireNonEmptyString(params.message, "message");
     const forkTurns = parseForkTurns(params.fork_turns);
+    const configuration = resolveAgentConfiguration(params, ctx, this.state.pi.getThinkingLevel?.());
+    const skillSelection = selectSkills(this.state.trustedSkills, message, params.skills);
+    assertSkillFiles(skillSelection.selected);
     // Exact tool inheritance is validated before a name/process reservation.
     const toolSources = this.requireSpawnToolSources();
     const id = makeId();
@@ -727,6 +774,9 @@ export class CollaborationManager {
         ctx,
         forkTurns,
         id,
+        configuration,
+        requestedSkills: params.skills,
+        skillSelection,
       });
       record = reserved.record;
       this.applyBrokerGrant(record, grant);
@@ -1105,7 +1155,7 @@ export class CollaborationManager {
   }
 
   async delegate(
-    params: { title?: string; task: string; context?: ContextMode },
+    params: { title?: string; task: string; context?: ContextMode } & RequestedAgentConfiguration,
     signal: AbortSignal | undefined,
     onUpdate: AgentToolUpdateCallback<DelegateDetails> | undefined,
     ctx: ExtensionContext,
@@ -1114,6 +1164,9 @@ export class CollaborationManager {
     const contextMode = params.context ?? this.state.settings.defaultContext;
     if (!this.canSpawn()) return this.depthFailure(params.task, contextMode);
     const task = requireNonEmptyString(params.task, "task");
+    const configuration = resolveAgentConfiguration(params, ctx, this.state.pi.getThinkingLevel?.());
+    const skillSelection = selectSkills(this.state.trustedSkills, task, params.skills);
+    assertSkillFiles(skillSelection.selected);
     const toolSources = this.requireSpawnToolSources();
     const id = makeId();
     const taskName = `legacy_${id.replace(/[^a-z0-9_]/g, "_").slice(-24)}`;
@@ -1132,6 +1185,9 @@ export class CollaborationManager {
         label,
         ctx,
         id,
+        configuration,
+        requestedSkills: params.skills,
+        skillSelection,
       });
       record = reserved.record;
       this.applyBrokerGrant(record, grant);
@@ -1367,6 +1423,9 @@ export class CollaborationManager {
       label: string;
       ctx: ExtensionContext;
       id?: string;
+      configuration: ReturnType<typeof resolveAgentConfiguration>;
+      requestedSkills?: string[];
+      skillSelection: ReturnType<typeof selectSkills>;
     } &
       (
         | { mode: "v2"; forkTurns: ForkTurns; contextMode?: never }
@@ -1403,6 +1462,21 @@ export class CollaborationManager {
         ? { mode: "v2" as const, forkTurns: input.forkTurns }
         : { mode: "legacy" as const, contextMode: input.contextMode }),
     });
+    record.requestedModel = input.configuration.requestedModel;
+    record.requestedThinking = input.configuration.requestedThinking;
+    record.intendedModel = input.configuration.model;
+    record.intendedThinking = input.configuration.thinking;
+    record.requestedSkills = input.requestedSkills ? [...new Set(input.requestedSkills)] : undefined;
+    record.skillSelection = input.skillSelection;
+    record.executionContext = createSubagentExecutionContext(parseExecutionContext(), {
+      id: record.id,
+      sessionDir,
+      skills: input.skillSelection.selected,
+      parentNodeId: `agent:${record.parentId ?? record.rootId}`,
+    });
+    record.traceId = record.executionContext.traceId;
+    record.nodeId = record.executionContext.nodeId;
+    record.parentNodeId = record.executionContext.parentNodeId;
     this.reserveActiveSlot(record);
     if (input.mode === "v2") this.reservePersistentSlot(record);
     this.reservedNames.add(input.taskName);
@@ -1493,10 +1567,10 @@ export class CollaborationManager {
           },
           cwd: ctx.cwd,
           sessionDir: record.sessionDir!,
-          model: ctx.model
-            ? { provider: ctx.model.provider, id: ctx.model.id }
+          model: record.intendedModel
+            ? { provider: record.intendedModel.slice(0, record.intendedModel.indexOf("/")), id: record.intendedModel.slice(record.intendedModel.indexOf("/") + 1) }
             : undefined,
-          thinkingLevel: this.state.pi.getThinkingLevel?.(),
+          thinkingLevel: record.intendedThinking,
         });
         record.forkSessionFile = seed.sessionFile;
       }
@@ -1524,9 +1598,10 @@ export class CollaborationManager {
       } else {
         args.push("--no-session");
       }
-      if (ctx.model) args.push("--model", `${ctx.model.provider}/${ctx.model.id}`);
-      const thinking = this.state.pi.getThinkingLevel?.();
-      if (thinking) args.push("--thinking", thinking);
+      if (record.intendedModel) args.push("--model", record.intendedModel);
+      if (record.intendedThinking) args.push("--thinking", record.intendedThinking);
+      args.push("--no-skills");
+      for (const skill of record.skillSelection?.selected ?? []) args.push("--skill", skill.filePath);
       const invocation = getPiInvocation(args, this.state.invocationBase);
       const brokerEnvironment = this.childBrokerEnvironment(record, ctx);
       checkCancelled();
@@ -1536,6 +1611,7 @@ export class CollaborationManager {
           ...brokerEnvironment,
           PI_SUBAGENT_LABEL: record.generatedLabel,
           PI_SUBAGENT_ACTIVE_TOOLS: JSON.stringify(sources.childTools),
+          ...(record.executionContext ? { PI_EXECUTION_CONTEXT: serializeExecutionContext(record.executionContext) } : {}),
         },
         envAllowlist: this.state.settings.childEnvAllowlist,
         startupTimeoutMs: this.state.settings.rpcStartupTimeoutMs,
@@ -1573,6 +1649,12 @@ export class CollaborationManager {
       );
       checkCancelled();
       const childState = await client.getState();
+      checkCancelled();
+      assertEffectiveConfiguration({ model: record.intendedModel, thinking: record.intendedThinking }, childState);
+      if (record.skillSelection) {
+        assertLoadedSkills(record.skillSelection, await client.getCommands());
+        record.effectiveSkills = [...record.skillSelection.selected];
+      }
       checkCancelled();
       this.applyChildState(record, childState);
       await client.setSessionName(record.generatedLabel).catch(() => undefined);

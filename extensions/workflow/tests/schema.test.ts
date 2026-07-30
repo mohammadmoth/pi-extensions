@@ -35,16 +35,14 @@ function write(dir: string, name: string, content: string): string {
 const minimal = (prompt = "Do {{input}}") => `description: test\nphases:\n  - id: run\n    prompt: ${JSON.stringify(prompt)}\n`;
 
 describe("secure YAML compiler and discovery", () => {
-	test("compiles the shipped example and active pipeline without Python", () => {
-		for (const file of [path.join(import.meta.dir, "..", "EXAMPLE.yml"), "/home/h4ni0/.pi/workflows/pipeline.yaml"]) {
-			const raw = parseYamlText(fs.readFileSync(file, "utf8"), path.basename(file));
-			const validationPath = file.endsWith("EXAMPLE.yml") ? path.join(path.dirname(file), "example.yml") : file;
-			expect(validateWorkflow(raw, validationPath, "global").phases.length).toBeGreaterThan(0);
-		}
+	test("compiles the shipped example without host-only inputs", () => {
+		const file = path.join(import.meta.dir, "..", "pipeline.example.yaml");
+		const raw = parseYamlText(fs.readFileSync(file, "utf8"), path.basename(file));
+		expect(validateWorkflow(raw, path.join(path.dirname(file), "pipeline-example.yaml"), "global").phases.length).toBeGreaterThan(0);
 	});
 
 	test("compiles every documented complete workflow block", () => {
-		for (const file of [path.join(import.meta.dir, "..", "EXAMPLE.md"), "/home/h4ni0/.pi/SPECS.md"]) {
+		for (const file of [path.join(import.meta.dir, "..", "README.md")]) {
 			const markdown = fs.readFileSync(file, "utf8");
 			const blocks = Array.from(markdown.matchAll(/```yaml\n([\s\S]*?)```/g), (match) => match[1]);
 			let compiled = 0;

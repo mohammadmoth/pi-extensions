@@ -1,4 +1,7 @@
 import type { RpcProcess } from "./rpc-process.ts";
+import type { NativeThinkingLevel } from "./model-config.ts";
+import type { SkillMetadata, SkillSelection } from "./skill-selector.ts";
+import type { ExecutionContextEnvelope } from "./runtime/execution-context.ts";
 
 export type ContextMode = "compact" | "fresh";
 export type ForkTurns = "none" | "all" | `${number}`;
@@ -73,6 +76,7 @@ export type RootTreeResourceEffectKind =
   | "connect"
   | "disconnect"
   | "unload"
+  | "reconfigure"
   | "reload"
   | "activate"
   | "deactivate";
@@ -376,6 +380,18 @@ export interface SubagentRecord {
   usage?: UsageStats;
   model?: string;
   thinkingLevel?: string;
+  requestedModel?: string;
+  requestedThinking?: NativeThinkingLevel;
+  intendedModel?: string;
+  intendedThinking?: NativeThinkingLevel;
+  requestedSkills?: string[];
+  skillSelection?: SkillSelection;
+  effectiveSkills?: SkillMetadata[];
+  traceId?: string;
+  nodeId?: string;
+  parentNodeId?: string;
+  eventLogPath?: string;
+  executionContext?: ExecutionContextEnvelope;
   nestedActiveCount?: number;
   pendingQuestion?: PendingQuestion;
   client?: RpcProcess;
@@ -440,6 +456,9 @@ export interface DelegateDetails {
   usage?: UsageStats;
   model?: string;
   thinkingLevel?: string;
+  requestedModel?: string;
+  requestedThinking?: string;
+  skills?: string[];
   error?: string;
   finalOutput?: string;
   events: RpcEventSummary[];

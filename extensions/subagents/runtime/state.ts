@@ -12,6 +12,7 @@ import type {
 import type { PiInvocationBase } from "../utils.ts";
 import type { PiMailbox } from "./pi-mailbox.ts";
 import type { SelfTurnReporter } from "./self-turn-reporter.ts";
+import type { SkillMetadata } from "../skill-selector.ts";
 
 export interface SubagentRuntimeState {
   pi: ExtensionAPI;
@@ -33,6 +34,8 @@ export interface SubagentRuntimeState {
   extensionPath: string;
   currentPath: string;
   projectTrusted: boolean;
+  /** Pi-admitted metadata captured before the current agent loop. */
+  trustedSkills: SkillMetadata[];
   closing: boolean;
   /** One shared teardown operation for every concurrent shutdown caller. */
   shutdownPromise: Promise<void> | undefined;
@@ -85,6 +88,7 @@ export function createSubagentRuntimeState(
     extensionPath: input.extensionPath,
     currentPath: input.currentPath,
     projectTrusted: false,
+    trustedSkills: [],
     closing: false,
     shutdownPromise: undefined,
     invocationBase: input.invocationBase,

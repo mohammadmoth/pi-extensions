@@ -1,9 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { RpcPhaseTransport } from "../rpc-client.ts";
-import { WorkflowRunner, extractTerminalStructuredResult, snapshotRunState, type PersistedRunSnapshot } from "../runner.ts";
+import { WorkflowRunner, extractTerminalStructuredResult, snapshotRunState, type PersistedRunSnapshot, type WorkflowRunnerDependencies } from "../runner.ts";
 import { PANEL_ENTRY_TYPE, RUN_STATE_ENTRY, SNAPSHOT_VERSION, validateWorkflow, type WorkflowRunState } from "../schema.ts";
+
+const durableRoot = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-runner-tests-"));
+afterAll(() => fs.rmSync(durableRoot, { recursive: true, force: true }));
 
 type ClientOptions = {
 	messages?: any[];
@@ -29,8 +33,9 @@ class FakeClient implements RpcPhaseTransport {
 		if (command.type === "get_state") {
 			this.options.onGetState?.();
 			if (this.options.getStateError) throw this.options.getStateError;
-			return { success: true, data: { sessionFile: "/tmp/child.jsonl" } };
+			return { success: true, data: { sessionFile: "/tmp/child.jsonl", thinkingLevel: "off" } };
 		}
+		if (command.type === "get_commands") return { success: true, data: { commands: [] } };
 		return { success: true };
 	}
 	waitForSettled(): Promise<void> {
@@ -85,7 +90,7 @@ function harness(
 	clientFactory: () => FakeClient,
 	persisted = true,
 	branch: any[] = [],
-	dependencies: { writeSystemPrompt?: (filePath: string, content: string) => void } = {},
+	dependencies: Pick<WorkflowRunnerDependencies, "writeSystemPrompt" | "onPersistenceBoundary"> = {},
 ) {
 	const appended: Array<{ type: string; data: any }> = [];
 	const sent: any[] = [];
@@ -105,6 +110,7 @@ function harness(
 			clients.push(client);
 			return client;
 		},
+		stateRoot: durableRoot,
 		...dependencies,
 	});
 	const ctx: any = {
@@ -284,9 +290,61 @@ describe("workflow state machine", () => {
 		expect(systemPrompt).not.toContain("PROMOTED_USER_TEXT");
 	});
 
+	test("resume from a named phase preserves immutable attempts and supersedes prior history", async () => {
+		const definition = validateWorkflow({ maxTransitions: 10, phases: [
+			{ id: "one", prompt: "one" },
+			{ id: "two", prompt: "two" },
+		] }, "/tmp/resume-from.yaml", "global");
+		let created = 0;
+		const first = harness(() => created++ === 0 ? new FakeClient() : new FakeClient({
+			messages: [{ role: "assistant", content: [{ type: "toolCall", id: "bad", name: "write", arguments: {} }], stopReason: "toolUse" }, { role: "toolResult", toolCallId: "bad", toolName: "write", isError: true, content: [{ type: "text", text: "failed" }] }],
+		}));
+		const failed = await first.runner.run({ workflow: definition, input: "x", ctx: first.ctx, displayPanel: false });
+		expect(failed.status).toBe("failed");
+		await new Promise((resolve) => setImmediate(resolve));
+		const resumedHarness = harness(() => new FakeClient());
+		expect(() => resumedHarness.runner.resume({ runId: failed.runId, workflow: definition, ctx: resumedHarness.ctx, displayPanel: false })).toThrow(/--retry/);
+		const resumed = await resumedHarness.runner.resume({ runId: failed.runId, workflow: definition, ctx: resumedHarness.ctx, retry: true, ackSideEffects: true, fromPhase: "one", displayPanel: false });
+		expect(resumed.status).toBe("succeeded");
+		const phaseOne = resumed.phases.find((phase) => phase.id === "one")!;
+		expect(phaseOne.attempts).toHaveLength(2);
+		expect(phaseOne.attempts?.[0]?.supersededBy).toBe(2);
+		expect(phaseOne.attempts?.[1]?.status).toBe("succeeded");
+		expect(fs.existsSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-1", "output.json"))).toBe(true);
+		expect(fs.existsSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-2", "output.json"))).toBe(true);
+	});
+
+	test("resumes durable raw and validated boundaries without another prompt", async () => {
+		for (const boundary of ["raw-complete", "validated"] as const) {
+			const definition = validateWorkflow({ phases: [{ id: "run", prompt: "x", output: "structured" }] }, `/tmp/resume-${boundary}.yaml`, "global");
+			let injected = false;
+			const first = harness(() => new FakeClient({ messages: structuredMessages(1) }), true, [], {
+				onPersistenceBoundary(current) { if (!injected && current === boundary) { injected = true; throw new Error(`crash after ${boundary}`); } },
+			});
+			const interrupted = await first.runner.run({ workflow: definition, input: "x", ctx: first.ctx, displayPanel: false });
+			expect(interrupted.status).toBe("failed");
+			const checkpoint = first.runner.inspectRun(interrupted.runId);
+			const attempt = checkpoint.state.phases.find((phase) => phase.id === "run")?.attempts?.[0];
+			expect(attempt?.cursor).toBe(boundary === "raw-complete" ? "raw-complete" : "validated");
+			expect(attempt?.resultArtifact?.sha256).toMatch(/^[a-f0-9]{64}$/);
+			if (boundary === "validated") expect(attempt?.outputArtifact?.sha256).toMatch(/^[a-f0-9]{64}$/);
+			const resumedHarness = harness(() => { throw new Error("a durable completion must not create another child"); });
+			const resumed = await resumedHarness.runner.resume({ runId: interrupted.runId, workflow: definition, ctx: resumedHarness.ctx, displayPanel: false });
+			expect(resumed.status).toBe("succeeded");
+			expect(resumedHarness.clients).toHaveLength(0);
+			expect(resumed.phases.find((phase) => phase.id === "run")?.attempts).toHaveLength(1);
+		}
+	});
+
 	test("propagates ephemeral sessions and orders normal append before phase append", async () => {
 		const h = harness(() => new FakeClient(), false);
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-append-"));
+		fs.mkdirSync(path.join(cwd, ".pi"));
+		fs.writeFileSync(path.join(cwd, ".pi", "APPEND_SYSTEM.md"), "normal append");
+		h.ctx.cwd = cwd;
+		h.ctx.isProjectTrusted = () => true;
 		const state = await h.runner.run({ workflow: workflow(), input: "x", ctx: h.ctx, displayPanel: true, recordCommandContext: true });
+		fs.rmSync(cwd, { recursive: true, force: true });
 		expect(state.status).toBe("succeeded");
 		const args = h.invocations[0].args;
 		expect(args).toContain("--no-session");
@@ -295,6 +353,9 @@ describe("workflow state machine", () => {
 		expect(args[appendIndexes[0] + 1]).toEndWith("APPEND_SYSTEM.md");
 		expect(args[appendIndexes[1] + 1]).toContain("pi-workflow-");
 		expect(h.invocations[0].env.PI_WORKFLOW_PARENT_PID).toBe(String(process.pid));
+		const executionContext = JSON.parse(String(h.invocations[0].env.PI_EXECUTION_CONTEXT));
+		expect(executionContext.nodeId).toBe(`phase:run:attempt:1`);
+		expect(fs.existsSync(executionContext.skillScope.path)).toBe(true);
 		expect(state.phases.find((phase) => phase.id === "run")?.sessionFile).toBeUndefined();
 		expect(h.appended.some((entry) => entry.type === PANEL_ENTRY_TYPE)).toBe(true);
 		expect(h.sent).toEqual([expect.objectContaining({ customType: "workflow-context", display: false })]);

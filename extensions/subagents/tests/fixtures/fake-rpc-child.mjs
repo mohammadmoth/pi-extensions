@@ -166,6 +166,10 @@ function settle(message, token, delay = Number(process.env.FAKE_SETTLE_DELAY_MS 
 }
 
 function handle(command) {
+  if (command.type === "get_commands") {
+    response(command, true, { commands: [] });
+    return;
+  }
   if (command.type === "get_state") {
     if (stallDiagnostics) return;
     response(command, true, {

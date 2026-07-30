@@ -148,7 +148,10 @@ describe("M14 legacy delegate compatibility", () => {
   test("locks params/details/rendering and preserves normal output beyond 220 characters", async () => {
     expect(Object.keys(DelegateParams.properties).sort()).toEqual([
       "context",
+      "model",
+      "skills",
       "task",
+      "thinking",
       "title",
     ]);
     expect(Value.Check(DelegateParams, {
@@ -198,8 +201,11 @@ describe("M14 legacy delegate compatibility", () => {
       "lastMessageSnippet",
       "maxDepth",
       "model",
+      "requestedModel",
+      "requestedThinking",
       "sessionDir",
       "sessionFile",
+      "skills",
       "status",
       "task",
       "thinkingLevel",

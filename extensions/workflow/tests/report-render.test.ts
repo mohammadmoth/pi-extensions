@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { Value } from "typebox/value";
 import workflowExtension, { isDirectWorkflowChild, sanitizeTerminalText } from "../index.ts";
 import { capParentText } from "../schema.ts";
@@ -92,11 +95,16 @@ describe("headless and child-mode contracts", () => {
 			sendMessage(message: any) { sent.push(message); },
 		};
 		workflowExtension(pi);
-		await command.handler("pipeline", {
-			cwd: process.cwd(), mode: "rpc", hasUI: true, isProjectTrusted: () => false,
-			ui: { editor() { throw new Error("editor must not open"); } },
-			sessionManager: { getSessionFile: () => undefined, getBranch: () => [] },
-		});
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-headless-"));
+		fs.mkdirSync(path.join(cwd, ".pi", "workflows"), { recursive: true });
+		fs.writeFileSync(path.join(cwd, ".pi", "workflows", "portable.yaml"), "phases:\n  - id: run\n    prompt: x\n");
+		try {
+			await command.handler("portable", {
+				cwd, mode: "rpc", hasUI: true, isProjectTrusted: () => true,
+				ui: { editor() { throw new Error("editor must not open"); } },
+				sessionManager: { getSessionFile: () => undefined, getBranch: () => [] },
+			});
+		} finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 		expect(sent.at(-1)?.content).toMatch(/requires explicit task text in rpc mode/);
 	});
 
