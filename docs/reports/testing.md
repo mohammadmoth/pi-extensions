@@ -2,110 +2,106 @@
 
 ## Overall Status
 
-**FAIL.** The current remediation fixes the previously reported VF-016, VF-017, and VF-018 cases: descriptor-anchored Skill-scope reads reject intermediate symlinks, both extensions require exact canonical loaded-Skill path identity, and workflow attempts persist requested/intended/effective configuration and selection metadata. All authoritative focused suites, typechecks, builds, dependency checks, and real Pi loading smokes pass.
+**FAIL.** Runtime, static, regression, build, dependency-resolution, real Pi loading, and live structured-workflow-to-nested-Subagent checks passed. The prior workflow trace-manifest defect is covered by passing terminal success/failure/abort/resume/supersession tests, and a live nested delegate started successfully without inheriting `workflow_phase_result` while the direct phase retained that tool.
 
-One additional acceptance defect was independently reproduced:
-
-- **VF-018:** a successfully completed workflow leaves its durable phase `node.json` at `status: "running"`, omits terminal output/artifact linkage from that node, and creates no workflow root node manifest. The checkpoint is correct, but the required restart-safe trace tree is stale and incomplete.
+The implementation nevertheless violates the plan's explicit final change-boundary acceptance criterion: relative to the stated clean baseline `b122819`, commit `8fc87d2` deletes the repository `LICENSE` and changes root `.gitignore`. This verified packaging/scope defect is **VF-015**.
 
 ## Tested Revision and Diff Scope
 
 - Repository root: `/home/mohmm/.pi/agent/git/github.com/h4ni0/pi`
-- Branch/revision: `feature-1` at `8fc87d2f882f2404c10dfa588364d2bb6c32a138`
-- Scope before this report update: 10 unstaged modified files, 350 insertions, 50 deletions; no staged or untracked files.
-- Changed implementation scope: subagent execution-context validation and loaded-Skill verification; workflow loaded-Skill verification, phase configuration persistence/inspection, and corresponding tests; development report.
-- Basis read: `APPEND_SYSTEM.md`, `docs/plan.md`, `docs/reports/development.md`, the prior testing report, affected extension documentation, workflow package/lock/TypeScript configuration, checked-in test scripts, Git status, staged/unstaged diffs, and relevant changed implementation/tests.
-- No `.github` CI directory or root package manifest exists. Authoritative commands came from `docs/plan.md`, checked-in test scripts, `extensions/workflow/README.md`, and `extensions/workflow/package.json`.
-- Runtime: Node 22.23.1, npm 10.9.8, Pi CLI 0.83.0, cached disposable Bun 1.3.14.
-- Verification did not modify source, tests, manifests, lockfiles, snapshots, dependencies, commits, branches, or worktrees. Temporary scripts, state roots, HOME directories, and build outputs were removed.
+- Branch/revision: `feature-1` at `4d005332b5c8d8cf8146adc546c2e72beb3ef92d`, matching `origin/feature-1`.
+- Plan baseline: `b1228198dbf0a10eda432d7b5a8e9c7674312fc7`.
+- Latest remediation commit: `4d00533`, changing `extensions/subagents/runtime/tool-list.ts` and `extensions/subagents/tests/fork-context.test.ts` (79 insertions, 4 deletions).
+- Full implementation range `b122819..HEAD`: 45 files, 2,744 insertions, 182 deletions. It includes planned extension/docs work but also the out-of-scope `.gitignore` modification and `LICENSE` deletion.
+- Working tree before this report rewrite: no staged or untracked files; one pre-existing unstaged modification, `docs/reports/development.md` (32 insertions, 39 deletions).
+- Applicable instructions/basis read: `APPEND_SYSTEM.md`, `docs/plan.md`, `docs/reports/development.md`, prior `docs/reports/testing.md`, both extension READMEs, workflow deployment/audit docs, workflow package/lock/config, all five checked-in test scripts, current source/tests, Git status, staged/unstaged diffs, and implementation commit range.
+- No root package manifest or `.github` CI workflow exists. Authoritative commands came from `docs/plan.md`, extension READMEs/deployment docs, checked-in scripts, and `extensions/workflow/package.json`.
+- Verification changed no source, test, manifest, lockfile, snapshot, dependency, commit, branch, or worktree. Only this report was rewritten. Temporary build and Pi-loading directories were removed.
 
 ## Requirement-to-Check Matrix
 
 | Acceptance requirement | Evidence | Result |
 |---|---|---|
-| Existing calls/YAML remain compatible | VF-009, VF-012 | PASS |
-| Exact/inherited model and thinking; startup verification | VF-006 through VF-012 | PASS for covered paths |
-| Automatic/explicit minimal Skill selection and exact native loading | VF-006, VF-007, VF-012, VF-016, VF-019 | PASS |
-| Nested trust/path/capability envelope and no symlink escape | VF-006, VF-009, VF-010, VF-019 | PASS |
-| Persistent-agent follow-up reload, lifecycle, races, cancellation, cleanup | VF-009, VF-010 | PASS |
-| Strict workflow defaults/phase precedence and shipped YAML | VF-007, VF-012 | PASS |
-| Private descriptor-anchored persistence, locks, artifact hashes, resume boundaries | VF-007, VF-012 | PASS for covered paths |
-| Durable requested/intended/effective phase configuration and retry provenance | VF-007, VF-012, VF-017 | PASS |
-| Resume/from-phase immutable history and no duplicate completed prompt | VF-007, VF-012 | PASS |
-| Restart-safe trace manifests with terminal status and navigable links | VF-018 | **FAIL** |
-| Real extension loading and Pi Skill metadata compatibility | VF-015, VF-016 | PASS |
-| Build/dependency/deployment boundary and portable fixtures | VF-003, VF-004, VF-013 | PASS |
-| Cleanup/no generated residue | VF-020 | PASS |
+| Existing calls/YAML and public behavior remain compatible | VF-007, VF-010 | PASS |
+| Canonical/inherited model and thinking; startup/effective-state checks | VF-007, VF-010, VF-013 | PASS for covered and live paths |
+| Deterministic automatic/explicit minimal Skills and exact native loading | VF-007, VF-010 | PASS |
+| Nested trust/tool/environment/depth/capability limits | VF-005, VF-007, VF-008, VF-013, VF-014 | PASS |
+| Direct phase retains `workflow_phase_result`; nested agent does not inherit it | VF-005, VF-013, VF-014 | PASS |
+| Persistent follow-up, reload, lifecycle, races, cancellation, repeated-run cleanup | VF-005, VF-007, VF-008 | PASS |
+| Strict workflow defaults/phase precedence and shipped YAML | VF-010 | PASS |
+| Private persistence, locks, artifact hashes, checkpoint/resume boundaries | VF-010 | PASS |
+| Terminal workflow/phase trace manifests and nested lineage | VF-010, VF-014 | PASS |
+| Resume/retry/from-phase immutable history and no duplicate completed prompt | VF-010 | PASS |
+| Static typing, focused/full tests, and generated/diff consistency | VF-004 through VF-010 | PASS |
+| Real entry-point loading and actual workflow-to-nested-agent behavior | VF-012 through VF-014 | PASS |
+| Build/dependency/package-directory deployment boundary | VF-003, VF-004, VF-011, VF-012, VF-015 | **FAIL — out-of-scope root files** |
+| Final diff restricted to requested extension/test/documentation scope | VF-015 | **FAIL** |
+| No generated test/build/lock residue | VF-004, VF-011, VF-015, VF-016 | PASS |
 
 ## Commands and Results
 
-All commands ran from the repository root unless noted.
+All shell commands ran from `/home/mohmm/.pi/agent/git/github.com/h4ni0/pi`. Wrappers reported the tested command's exit code while keeping the harness available to record failures.
 
-- **VF-001 — PASS (repository basis and diff scope).** `pwd; env | grep '^PI_'; git rev-parse --show-toplevel; git status --short --branch; git status --porcelain=v2; git diff --cached; git diff --stat; git diff --name-status; git ls-files --others --exclude-standard; git rev-parse HEAD` exited 0. Root/revision matched the values above, staged and untracked sets were empty, and the unstaged scope was the 10 files listed in the development report.
-- **VF-002 — PASS (instructions, plan, and authoritative-command inspection).** Read `APPEND_SYSTEM.md`, `docs/plan.md`, `docs/reports/development.md`, both affected READMEs, workflow manifest/lock/config, and all five test scripts. A `.github` lookup reported that the directory is absent; no CI commands were available. One broad repository search initially used an invalid regular expression and was replaced by successful literal searches; this was an inspection-query error, not product execution.
-- **VF-003 — PASS (format/boundary/fixture audit).** `git diff --check; git diff --cached --check; <literal cross-extension import searches>; git grep -nE 'EXAMPLE\.(yml|yaml|md)|/home/h4ni0' -- extensions/subagents/tests extensions/workflow/tests` exited 0 with clean diffs, no workflow↔subagents runtime import, and no stale host-only fixture references.
-- **VF-004 — PASS (toolchain and dependency baseline).** `node --version; npm --version; pi --version; npm ls --prefix extensions/workflow --omit=dev` exited 0. Output: Node 22.23.1, npm 10.9.8, Pi 0.83.0, and only `yaml@2.9.0`.
-- **VF-005 — PASS (pre-test residue baseline).** `find extensions/subagents extensions/workflow/node_modules -maxdepth 3 -type l; find ~/.pi/agent/workflows/runs -type d -name lock; find extensions -type d -name lock` exited 0. Only the lock-installed workflow `.bin/yaml` link and this active verification workflow's pre-existing ownership lock were present.
-- **VF-006 — PASS (focused subagent remediation).** With the installed Pi module directory and cached Bun on `PATH`, `extensions/subagents/tests/run-tests.sh extensions/subagents/tests/config-selection.test.ts` exited 0: **7 passed, 0 failed**.
-- **VF-007 — PASS (focused workflow remediation).** `extensions/workflow/tests/run-tests.sh extensions/workflow/tests/persistence-selection.test.ts extensions/workflow/tests/runner.test.ts` exited 0: **25 passed, 0 failed**.
-- **VF-008 — PASS (subagents typecheck).** `extensions/subagents/tests/run-typecheck.sh` exited 0 with no diagnostics.
-- **VF-009 — PASS (subagents full suite).** `extensions/subagents/tests/run-tests.sh` exited 0: **271 passed, 0 failed**, 24 files.
-- **VF-010 — PASS (nested environment regression).** `extensions/subagents/tests/run-nested-env-regression.sh` exited 0: **20 passed, 0 failed**.
-- **VF-011 — PASS (workflow typecheck).** `extensions/workflow/tests/run-typecheck.sh` exited 0 with no diagnostics.
-- **VF-012 — PASS (workflow full suite).** `extensions/workflow/tests/run-tests.sh` exited 0: **55 passed, 0 failed**, 5 files. This includes schema/docs parsing, failure/cancellation paths, concurrency rejection, shutdown, resume/retry/from-phase, artifact integrity, locks, RPC cleanup, and the remediation tests.
-- **VF-013 — PASS (documented entry-point builds).** `bun build extensions/subagents/index.ts --target=node --packages=external --outfile=<temporary>` and the equivalent workflow build both exited 0. Outputs were 501,392 and 150,140 bytes and were removed by a trap.
-- **VF-014 — RETESTED (loading-smoke harness setup).** The first disposable-HOME loading wrapper exited 1 before invoking Pi because one Bash `local` declaration expanded an unset variable. The corrected wrapper separated declarations and is the VF-015 command. This was a verification-script error, not product evidence.
-- **VF-015 — PASS (real Pi extension loading).** `printf <get_commands> | env -u PI_EXECUTION_CONTEXT ... HOME=<temporary> PI_OFFLINE=1 timeout 30 pi --mode rpc --no-session --no-skills --no-extensions -e <entry>` exited 0 for both entry points. Workflow registered its workflow surface; subagents registered the agents surface. Temporary HOME/output directories were removed.
-- **VF-016 — PASS (real Pi Skill metadata).** Real Pi RPC loaded a temporary `SKILL.md` via `--no-skills --skill <absolute path>` and served `get_commands`; exit 0. The command was `skill:verification-demo` with `sourceInfo.path` exactly equal to the canonical selected file.
-- **VF-017 — PASS (configuration persistence remediation).** The focused fake-transport run from VF-007 completed successfully and its checkpoint/node assertions proved requested, intended, effective, selection fingerprint/reasons, and `verifiedAt` persistence. An independent disposable runner reproduction likewise reported a succeeded checkpoint. Its first invocation exited 1 because a temporary importer lacked package resolution; rerunning with the installed global module root in `NODE_PATH` exited 0.
-- **VF-018 — FAIL (terminal trace-manifest consistency).** The corrected independent fake-transport reproduction described below exited 0 and printed `{"workflowStatus":"succeeded","attemptStatus":"succeeded","phaseNodeStatus":"running","workflowNodeExists":false,"outputReferenceInNode":false}`.
-- **VF-019 — PASS (independent adversarial remediation reproduction).** `NODE_PATH=<installed-global-modules> bun <temporary-check.ts>` exited 0. It independently rejected an intermediate Skill-scope symlink, rejected six missing/relative/symlinked/mismatched/duplicate/extra loaded-Skill metadata cases in each extension, and accepted exact canonical metadata in each extension.
-- **VF-020 — PASS (final scope and cleanup audit).** `git status --short --branch; git diff --stat; git diff --check; find <dependency-link roots>; find /tmp <verification patterns>; find ~/.pi/agent/workflows/runs -type d -name lock` exited 0. No temporary verification directories, bundles, test dependency links, or repository locks remained. The only workflow lock was the same active parent-phase lock present before testing.
+- **VF-001 — PASS (repository basis).** `pwd; env | grep '^PI_'; git rev-parse --show-toplevel; git status --short --branch` and staged/unstaged `git diff` inspection completed successfully. Root and branch matched the scope above; staged diff was empty; only `docs/reports/development.md` was unstaged.
+- **VF-002 — PASS (instructions, plan, manifests, and source inspection).** Read the basis files listed above and inspected `git show HEAD`, current `tool-list.ts`, the added regressions, package/lock/config, deployment docs, and authoritative scripts. Repository search found no `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, root package manifest, or `.github` workflow.
+- **VF-003 — PASS (toolchain/dependency baseline).** `node --version; npm --version; pi --version; npx --yes -p bun -c 'command -v bun; bun --version'; npm ls --prefix extensions/workflow --omit=dev` exited 0 for both recorded subchecks. Decisive output: Node `v22.23.1`, npm `10.9.8`, Pi `0.83.0`, Bun `1.3.14`, and only `yaml@2.9.0`.
+- **VF-004 — PASS (format, fixture, package-boundary, and residue baseline).** `git diff --check; git diff --cached --check; <cross-extension import search>; <host-only fixture search>; find ... -type l; find ... -name lock` exited 0. No cross-package runtime import or stale host fixture was found. Only the declared workflow `.bin/yaml` link and this active parent workflow's ownership lock existed.
+- **VF-005 — PASS (focused remediation regression).** With Bun on `PATH` and `PI_CODING_AGENT_MODULE_DIR` set to the installed NVM Pi package, `extensions/subagents/tests/run-tests.sh extensions/subagents/tests/fork-context.test.ts` exited 0: **11 passed, 0 failed**. It covered helper filtering, provider preflight, stale child activation, actual spawn environment/CLI tools, rollback, and fork behavior.
+- **VF-006 — PASS (subagents typecheck).** `extensions/subagents/tests/run-typecheck.sh` exited 0 with no diagnostics.
+- **VF-007 — PASS (subagents full suite).** `extensions/subagents/tests/run-tests.sh` exited 0: **273 passed, 0 failed**, 18,561 assertions across 24 files. This includes negative configuration, exact Skill paths, symlink/trust checks, persistent reload, broker/race/cancellation, RPC cleanup, security, compatibility, UI, and the remediation regression a second time.
+- **VF-008 — PASS (nested environment regression).** `extensions/subagents/tests/run-nested-env-regression.sh` exited 0: **20 passed, 0 failed**, 10,123 assertions. Inherited `PI_SUBAGENT_*` controls were sanitized and concurrent durable completion behavior passed.
+- **VF-009 — PASS (workflow typecheck).** `extensions/workflow/tests/run-typecheck.sh` exited 0 with no diagnostics.
+- **VF-010 — PASS (workflow full suite).** `extensions/workflow/tests/run-tests.sh` exited 0: **55 passed, 0 failed**, 212 assertions across 5 files. Coverage includes schema/docs parsing, phase configuration, sticky tool failures, structured correlation, cancellation/shutdown, concurrency rejection, terminal root/phase manifests, raw/validated resume without another prompt, from-phase supersession, descriptor-anchored writes, replacement races, hashes, locks, RPC cleanup, and headless behavior.
+- **VF-011 — PASS (documented entry-point builds).** `bun build extensions/subagents/index.ts --target=node --packages=external --outfile=<temp>/subagents-build.js` and the equivalent workflow command exited 0. Outputs were 501,542 and 152,206 bytes; the temporary directory was removed.
+- **VF-012 — PASS (real Pi offline loading smoke).** For each entry point, `printf '{"type":"get_commands","id":"verify"}\n' | env -u PI_EXECUTION_CONTEXT HOME=<temp> PI_OFFLINE=1 timeout 30 pi --mode rpc --no-session --no-skills --no-extensions -e <entry>` exited 0 after sanitizing `PI_SUBAGENT_*`. Pi reported the `agents` and `workflow` command surfaces respectively; temporary HOME/output directories were removed.
+- **VF-013 — PASS (live structured phase to nested Subagent).** Invoked the real `delegate` tool from this structured `03-testing` phase with fresh context, `thinking: off`, and `skills: []`. The disposable child completed, reported the correct cwd, and confirmed `workflow_phase_result` was absent from its available tool list. No child tool was invoked and Git scope remained unchanged.
+- **VF-014 — PASS (live direct-phase/nested trace and capability inspection).** Read the active workflow root, phase, nested agent node, and nested `agent.json`. The phase's intended/effective tools include `workflow_phase_result`; the delegate started and completed without it; trace IDs match; the nested node's parent is `phase:testing:attempt:1`; and its process is closed with completed turn outcome.
+- **VF-015 — FAIL (final revision and scope audit).** `git diff --stat b122819..HEAD; git diff --name-status b122819..HEAD; git diff b122819..HEAD -- .gitignore; git diff --summary b122819..HEAD -- LICENSE; git status --short --branch; git diff --check; git diff --cached --check; <residue searches>` completed with diff checks at exit 0, but decisively showed `M .gitignore` and `D LICENSE`. `git log` attributes both to implementation commit `8fc87d2`. Runtime/test residue remained clean apart from the declared YAML link and active parent workflow lock.
+- **VF-016 — PASS (report publication and final cleanup).** `git status --short --branch; git diff --check; git diff --cached --check; <test-link and lock searches>; wc -c < docs/reports/testing.md` completed with both diff-check exits 0. Status contained only the pre-existing development report and this permitted testing report; no generated test links, repository locks, or build outputs remained. The sole YAML binary link is lock-installed, and the sole workflow lock belongs to this active verification phase.
 
 ## Runtime and Packaging Verification
 
-- Both extension entry points bundled successfully with external packages.
-- Real Pi 0.83.0 loaded both extensions without a provider prompt or paid call.
-- Real Pi supplied the exact absolute `sourceInfo.path` now required by both loaded-Skill verifiers.
-- Workflow resolves its sole production dependency, `yaml@2.9.0`; package and lock pins agree.
-- No runtime import crosses the independently deployable workflow/subagents package boundary.
-- `npm pack` is not an authoritative deployment path for this private directory extension; deployment is documented as directory plus lockfile. A clean `npm ci` copy was not performed because this read-only verification phase forbids installing dependencies. Existing lock-installed resolution and both external-package builds passed.
-- TUI visual interaction and a provider-backed workflow→nested-agent run were not used. Headless command/tool contracts, fake transports, lifecycle suites, and real no-prompt entry-point loading covered executable local surfaces.
+- Both extension entry points bundled successfully with packages external.
+- Real Pi 0.83.0 loaded both source entry points through RPC.
+- A real provider-backed nested delegate was spawned from this structured workflow phase and collected successfully. The direct phase's durable effective configuration contains `workflow_phase_result`; the nested child does not expose it.
+- Workflow resolves its sole runtime dependency, exactly `yaml@2.9.0`; package and lock pins agree.
+- No runtime import crosses between the independently deployable workflow and Subagent directories.
+- `npm pack` is explicitly not the deployment path for this private, versionless directory package. A clean temporary `npm ci` was not run because this verification phase is prohibited from installing dependencies; installed lock-based resolution, real loading, and both builds passed.
+- The repository package boundary itself fails because `LICENSE` was removed and root `.gitignore` was changed outside the plan's allowed final scope.
 
 ## Verified Defects
 
-### VF-018 — Workflow trace manifests remain stale and incomplete after terminal completion
+### VF-015 — Implementation commit deletes the repository license and changes an out-of-scope root file
 
 - **Result:** FAIL
 - **Severity:** MEDIUM
-- **Category:** tracing / durable state consistency / restart inspection
-- **Affected file/component:** `extensions/workflow/execution-context.ts`; `extensions/workflow/runner.ts` phase `node.json` lifecycle
-- **Exact command/reproduction:** Create a temporary-state `WorkflowRunner` with the same deterministic fake RPC transport shape used by `extensions/workflow/tests/runner.test.ts`; run one phase with `thinking: off` and `skills: []`; after `runner.run()` returns, read `<stateRoot>/<runId>/phases/run/attempt-1/node.json` and test `<stateRoot>/<runId>/node.json`. Execute with `NODE_PATH=/home/mohmm/.nvm/versions/node/v22.23.1/lib/node_modules PATH=<cached-bun>:$PATH bun /tmp/workflow-node-repro.<id>/repro.ts`.
-- **Expected result:** A succeeded workflow has a workflow root manifest and a terminal phase manifest whose status is `succeeded` and whose session/result/output artifact links match the immutable succeeded attempt/checkpoint.
-- **Actual result:** Workflow and attempt statuses are `succeeded`, but phase `node.json` remains `running`, contains no output reference, and the workflow root `node.json` does not exist.
-- **Evidence:** Reproduction output: `{"workflowStatus":"succeeded","attemptStatus":"succeeded","phaseNodeStatus":"running","workflowNodeExists":false,"outputReferenceInNode":false}`. Source search finds phase-node writes only during context creation, startup, and post-start verification; there is no terminal rewrite or workflow-root node creation.
-- **Likely ownership:** implementation
-- **Required fix:** Create/update a workflow root node at run lifecycle boundaries. Atomically rewrite each phase-attempt node after raw completion, validation, failure, interruption, abort, retry supersession, and terminal completion, preserving requested/intended/effective configuration while adding terminal status, timestamps, session, result/output artifact references, and parent/child links. Keep checkpoint authority and bounded inspection behavior unchanged.
-- **Exact re-verification:** Rerun the VF-018 reproduction and require `workflowNodeExists:true`, `phaseNodeStatus:"succeeded"`, and terminal result/output links matching checkpoint hashes. Add succeeded, failed-before-prompt, failed-after-prompt, aborted, interrupted, raw-complete-resume, validated-resume, and from-phase supersession node-manifest tests; then rerun both workflow focused scripts, real loading smoke, builds, and cleanup audit.
+- **Category:** packaging / change-boundary compliance
+- **Affected file/component:** root `LICENSE`; root `.gitignore`; implementation commit `8fc87d2`
+- **Exact command/reproduction:** From the repository root run `git diff --name-status b122819..HEAD -- .gitignore LICENSE; git diff b122819..HEAD -- .gitignore; git diff --summary b122819..HEAD -- LICENSE; git log --oneline --all -- LICENSE .gitignore`.
+- **Expected result:** Per `docs/plan.md`, the final implementation diff is limited to `docs/plan.md`, `extensions/subagents/**`, `extensions/workflow/**`, their tests/docs, and phase reports; the existing repository license remains present.
+- **Actual result:** The range reports `M .gitignore` and `D LICENSE`. `.gitignore` removes the `docs/plan.md` ignore entry, and the 22-line MIT license is absent from HEAD. Both changes entered in `8fc87d2`.
+- **Evidence:** `git diff --summary b122819..HEAD -- LICENSE` prints `delete mode 100644 LICENSE`; `git diff b122819..HEAD -- .gitignore` shows deletion of `docs/plan.md` from the ignore list; the full range contains 45 files rather than only the permitted extension/docs boundary.
+- **Likely ownership:** packaging / implementation
+- **Required fix:** Restore `LICENSE` byte-for-byte from `b122819`, restore the root `.gitignore` policy unless a separately approved repository-level change exists, and keep already tracked plan/report files without unrelated root-policy changes.
+- **Exact re-verification:** Run `git diff --name-status b122819..HEAD -- .gitignore LICENSE` and require no output; run `git show HEAD:LICENSE` and compare its SHA-256 with `git show b122819:LICENSE`; then rerun VF-004 through VF-016.
 
 ## Environment Blockers
 
-No unresolved environment blocker prevented in-repository verification. Bun, Pi, descriptor-relative `/proc/self/fd`, and the pinned workflow dependency were available.
+No environment blocker prevented critical in-repository runtime verification. Bun was available through the cached `npx` package, the installed Pi module directory was usable, Linux descriptor-relative filesystem support was available, and the workflow dependency was installed.
 
-The external workflow configurator referenced by `extensions/workflow/AUDIT.md` is absent from this repository. Its schema parity remains a separate deployment gate if that sidecar is deployed; it does not explain or block VF-018.
+The external workflow configurator referenced by `extensions/workflow/AUDIT.md` is absent. Its regenerated schema parity remains a separate deployment gate if that sidecar is deployed; it does not explain VF-015.
 
 ## Untested or Partially Tested Risks
 
-- A provider-backed workflow→phase→agent→nested-agent execution was not performed; the plan explicitly avoids paid-model dependencies. Fake transports and real no-prompt Pi loading cover local integration surfaces.
-- Cross-platform `/dev/fd` behavior was not testable on this Linux host; `/proc/self/fd` behavior passed.
-- The subagent descriptor-anchored reader passed intermediate-symlink tests. A deterministic injected ancestor-replacement seam is not present in that module, so replacement-race assurance additionally relies on source inspection of descriptor-relative traversal.
-- PID reuse, every stale-lock age branch, retention limits, and every fsync fault boundary are not exhaustively covered by the current workflow suite.
-- TUI visual width/focus behavior was not manually exercised.
-- Clean-copy dependency installation and the external configurator parity gate remain unperformed under the read-only/environment constraints described above.
+- Clean-copy `npm ci` was not performed because this read-only verification phase forbids dependency installation. The existing lock-installed dependency, real Pi loading, and builds passed.
+- The external configurator parity/regeneration gate could not be run because its source is outside this repository.
+- Manual TUI focus, width, IME, and accessibility interaction was not exercised; checked-in render/headless tests passed.
+- Non-Linux descriptor behavior, PID-reuse lock behavior, every fsync fault boundary, and exhaustive retention limits were not independently exercised.
+- The live run proved phase-to-delegate startup and capability scoping. It did not create an additional sub-subagent because the disposable probe was intentionally read-only.
 
 ## Required Re-verification
 
-1. Fix VF-018 by creating the workflow root trace node and making phase node manifests terminally consistent with immutable checkpoints/artifact references.
-2. Add terminal manifest tests for success, all failure/cancellation states, crash-boundary resume, retry, and from-phase supersession.
-3. Rerun all five checked-in focused scripts, both documented builds, `npm ls`, diff checks, real Pi extension loading, real Skill metadata, adversarial scope/loaded-Skill checks, and cleanup audit.
+1. Restore the out-of-scope root `LICENSE` and `.gitignore` state described in VF-015.
+2. Rerun the focused fork-context regression, all five authoritative scripts, both builds, dependency check, real Pi loading smoke, and the live structured-phase nested delegate probe.
+3. Recompare the complete implementation range with `b122819` and require no unapproved file outside the plan's extension/test/documentation boundary.
 4. Complete the external configurator parity gate separately if that sidecar is part of deployment.
