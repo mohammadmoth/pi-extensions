@@ -18,10 +18,64 @@ export interface ExecutionContextEnvelope {
 }
 
 const ID = /^[A-Za-z0-9:_-]{1,256}$/;
+const DIRECTORY_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+const FILE_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;
+const DESCRIPTOR_ROOT = fs.existsSync("/proc/self/fd") ? "/proc/self/fd" : fs.existsSync("/dev/fd") ? "/dev/fd" : undefined;
 function contained(root: string, candidate: string): boolean {
   const resolvedRoot = path.resolve(root);
   const resolved = path.resolve(candidate);
   return resolved === resolvedRoot || resolved.startsWith(`${resolvedRoot}${path.sep}`);
+}
+function descriptorPath(fd: number, name?: string): string {
+  if (!DESCRIPTOR_ROOT) throw new Error("Secure execution context validation requires descriptor-relative filesystem access");
+  return name ? `${DESCRIPTOR_ROOT}/${fd}/${name}` : `${DESCRIPTOR_ROOT}/${fd}`;
+}
+function safeComponent(component: string): void {
+  if (!component || component === "." || component === ".." || component.includes("/") || component.includes("\\"))
+    throw new Error("Unsafe execution context path component");
+}
+function openDirectoryNoFollow(directory: string): number {
+  if (!DESCRIPTOR_ROOT) throw new Error("Secure execution context validation requires descriptor-relative filesystem access");
+  const absolute = path.resolve(directory);
+  const parsed = path.parse(absolute);
+  let fd = fs.openSync(parsed.root, DIRECTORY_FLAGS);
+  try {
+    for (const component of absolute.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+      safeComponent(component);
+      const next = fs.openSync(descriptorPath(fd, component), DIRECTORY_FLAGS);
+      if (!fs.fstatSync(next).isDirectory()) { fs.closeSync(next); throw new Error("Unsafe execution trace root"); }
+      fs.closeSync(fd);
+      fd = next;
+    }
+    return fd;
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+function readScopeAnchored(traceRoot: string, scopePath: string): Buffer {
+  const relative = path.relative(path.resolve(traceRoot), path.resolve(scopePath));
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Execution context paths escape the trace root");
+  const components = relative.split(path.sep);
+  const name = components.pop()!;
+  components.forEach(safeComponent);
+  safeComponent(name);
+  let directoryFd = openDirectoryNoFollow(traceRoot);
+  try {
+    for (const component of components) {
+      const next = fs.openSync(descriptorPath(directoryFd, component), DIRECTORY_FLAGS);
+      if (!fs.fstatSync(next).isDirectory()) { fs.closeSync(next); throw new Error("Unsafe execution Skill scope directory"); }
+      fs.closeSync(directoryFd);
+      directoryFd = next;
+    }
+    const fileFd = fs.openSync(descriptorPath(directoryFd, name), FILE_FLAGS);
+    try {
+      const stat = fs.fstatSync(fileFd);
+      if (!stat.isFile() || stat.size > 256 * 1024 || (typeof process.getuid === "function" && stat.uid !== process.getuid()))
+        throw new Error("Unsafe execution Skill scope");
+      return fs.readFileSync(fileFd);
+    } finally { fs.closeSync(fileFd); }
+  } finally { fs.closeSync(directoryFd); }
 }
 function hash(file: string): string { return createHash("sha256").update(fs.readFileSync(file)).digest("hex"); }
 
@@ -34,11 +88,10 @@ export function parseExecutionContext(raw = process.env.PI_EXECUTION_CONTEXT): E
   if (value.nodeType !== "workflow-phase" && value.nodeType !== "subagent") throw new Error("Unsupported execution context node type");
   if (!path.isAbsolute(value.traceRoot) || !path.isAbsolute(value.skillScope?.path) || !contained(value.traceRoot, value.skillScope.path))
     throw new Error("Execution context paths escape the trace root");
-  const stat = fs.lstatSync(value.skillScope.path);
-  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 256 * 1024) throw new Error("Unsafe execution Skill scope");
-  if (!/^[a-f0-9]{64}$/.test(value.skillScope.sha256) || hash(value.skillScope.path) !== value.skillScope.sha256)
+  const scopeBytes = readScopeAnchored(value.traceRoot, value.skillScope.path);
+  if (!/^[a-f0-9]{64}$/.test(value.skillScope.sha256) || createHash("sha256").update(scopeBytes).digest("hex") !== value.skillScope.sha256)
     throw new Error("Execution Skill scope hash mismatch");
-  const scope = JSON.parse(fs.readFileSync(value.skillScope.path, "utf8"));
+  const scope = JSON.parse(scopeBytes.toString("utf8"));
   if (scope?.version !== 1 || !Array.isArray(scope.skills) || scope.skills.length > 64) throw new Error("Malformed execution Skill scope");
   return value;
 }

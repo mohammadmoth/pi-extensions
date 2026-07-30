@@ -2,62 +2,83 @@
 
 ## Status
 
-**BLOCKED.** Implementation did not begin because the mandatory read-only subagent startup failed with `Cannot reconstruct inherited active tools in child: workflow_phase_result`. The workflow-runner invariant states that any failed tool execution fails this phase, and the phase policy requires using a subagent and collecting its result before completion. Independent testing/review has not been rerun and is not claimed.
+**COMPLETE.** Implemented and developer-validated the three current remediation findings (VF-016, VF-017, and VF-018). This status means implementation and developer-side checks completed; independent testing/review has not been rerun and is not claimed.
 
 ## Implemented Acceptance Criteria
 
-None in this phase. The three candidate defects in `docs/reports/testing.md` remain unmodified by this phase.
+- Execution-context Skill scopes are opened from a no-follow, descriptor-anchored trace-root walk. Intermediate symlinks and ancestor replacement cannot redirect the validated read outside the trace root; the opened file is owner-checked, bounded, hashed, and parsed from the same descriptor-backed bytes.
+- Both independently deployable extensions now fail closed unless every loaded Skill command has a non-empty absolute path pointing to the exact canonical, regular, non-symlink selected file. Missing/relative/symlinked/mismatched paths, duplicate names, ambiguous expected names, and extra loaded Skills are rejected.
+- Workflow phase attempts now durably retain field-absent-compatible requested, intended, and verified effective model/thinking/Skill/tool configuration, selection reasons/version/fingerprint, and verification time.
+- Phase trace manifests include the same requested/intended/effective configuration and verified Skill-selection metadata before prompting and after startup verification.
+- Retry metadata records whether selection reused an unchanged catalog fingerprint or changed after catalog drift; existing attempt records remain immutable.
+- `/workflow inspect` renders requested/effective model and thinking plus selected Skill mode/fingerprint, while labeling older field-absent attempts as legacy/unrecorded.
 
 ## Files Changed
 
-- `docs/reports/development.md` — updated with this blocked-phase report.
-
-No source code or tests were edited. The repository already contained a substantial staged implementation before this phase began.
+- `extensions/subagents/runtime/execution-context.ts` — descriptor-anchored, no-follow Skill-scope validation.
+- `extensions/subagents/skill-selector.ts` — exact loaded-Skill path and identity verification.
+- `extensions/subagents/tests/config-selection.test.ts` — intermediate-symlink and malformed/exact loaded-Skill regressions.
+- `extensions/workflow/skill-selector.ts` — standalone equivalent exact loaded-Skill verification.
+- `extensions/workflow/schema.ts` — optional durable phase configuration/selection record types.
+- `extensions/workflow/runner.ts` — persist requested/intended/effective configuration, trace metadata, and retry selection provenance.
+- `extensions/workflow/index.ts` — expose persisted configuration in workflow inspection output.
+- `extensions/workflow/tests/persistence-selection.test.ts` — loaded-Skill verification regressions.
+- `extensions/workflow/tests/runner.test.ts` — checkpoint/node metadata and unchanged/changed retry fingerprint coverage.
+- `docs/reports/development.md` — this report.
 
 ## Key Design and Dependency Decisions
 
-- Stopped before source edits after the mandatory subagent runtime failed, rather than bypassing the required investigation policy or claiming unperformed work.
-- Added no dependencies and made no package or lockfile changes.
+- Reused the descriptor-relative `/proc/self/fd` or `/dev/fd` pattern already established by workflow persistence instead of adding a filesystem dependency.
+- Kept workflow and subagent verification implementations package-local so each extension remains independently deployable; no cross-extension runtime import was introduced.
+- Compared both canonical paths and filesystem device/inode identity after regular-file/no-symlink checks. Missing path metadata is treated as a Pi compatibility failure rather than accepted by name alone.
+- Added only optional checkpoint fields, preserving reads of existing field-absent checkpoints.
+- Added no dependencies and changed no package or lockfile. Workflow remains pinned solely to `yaml@2.9.0`.
 
 ## Tests and Checks Run
 
-No implementation checks were run because implementation could not responsibly begin after the phase-fatal startup failure.
+Successful commands:
 
-Precondition inspection completed successfully:
+- Focused subagent remediation test: 7 passed, 0 failed.
+- Focused workflow remediation tests: 24 passed, 0 failed.
+- `extensions/subagents/tests/run-typecheck.sh` — exit 0.
+- `extensions/workflow/tests/run-typecheck.sh` — exit 0 (including final rerun).
+- `extensions/subagents/tests/run-tests.sh` — 271 passed, 0 failed.
+- `extensions/workflow/tests/run-tests.sh` — final run: 55 passed, 0 failed.
+- `extensions/subagents/tests/run-nested-env-regression.sh` — 20 passed, 0 failed.
+- `bun build extensions/subagents/index.ts --target=node --packages=external --outfile=<temporary>` — exit 0; temporary bundle removed.
+- `bun build extensions/workflow/index.ts --target=node --packages=external --outfile=<temporary>` — exit 0; temporary bundle removed.
+- `npm ls --prefix extensions/workflow --omit=dev` — exit 0; only `yaml@2.9.0`.
+- `git diff --check` — exit 0.
+- Residue scan found no test dependency symlinks, run lock directories, or temporary build bundles.
 
-- Located the repository root at `/home/mohmm/.pi/agent/git/github.com/h4ni0/pi`.
-- Read `docs/plan.md` fully and confirmed it is related to the task.
-- Read `docs/reports/testing.md`, `extensions/README.md`, `extensions/subagents/README.md`, `extensions/workflow/README.md`, and `extensions/workflow/package.json`.
-- Searched for `AGENTS.md`; none was present.
-- Inspected `git status`, staged diff, and unstaged diff before editing. The checkout had 43 staged files (2,325 insertions, 177 deletions) and no unstaged source diff.
-- `git diff --cached --check` and `git diff --check` both exited 0.
-
-Failed mandatory invocation:
-
-- `spawn_agent` for read-only investigation — failed before agent creation with `Cannot reconstruct inherited active tools in child: workflow_phase_result`.
+One initial workflow typecheck invocation was mistakenly started concurrently with the workflow test script and exited 1 because both scripts attempted to create the same temporary dependency link (`ln: Already exists`). The scripts cleaned the link, and the typecheck was rerun sequentially with exit 0. This was test-harness contention, not a source/typecheck failure.
 
 ## Existing User Changes Preserved
 
-- Preserved all pre-existing staged source, test, documentation, `.gitignore`, and license changes.
-- Made no reset, checkout, commit, branch, worktree, destructive cleanup, or source reformat.
-- The only phase-authored change is this report update.
+- The checkout was clean before editing: no staged or unstaged changes were present.
+- No reset, checkout, commit, branch, worktree, generated dependency installation, or destructive Git operation was performed.
+- Changes remain limited to the planned subagent/workflow source, tests, and this report.
 
 ## Confirmed Remediation Findings Addressed
 
-None. `docs/reports/testing.md` identifies VF-016, VF-017, and VF-018 as candidate remediation findings, but this phase was blocked before the required delegated investigation and implementation could proceed.
+- **VF-016:** confirmed in the prior parser and fixed with component-wise no-follow descriptor traversal plus a regression proving an intermediate symlink cannot escape the trace root.
+- **VF-017:** confirmed in both duplicated selectors and fixed fail-closed. Both suites now cover missing, relative, symlinked, mismatched, duplicate, extra, and exact loaded paths.
+- **VF-018:** confirmed in `PhaseAttempt`/`runPhase` and fixed in checkpoint attempts, phase node manifests, retry provenance, and inspection rendering. Tests verify successful persistence, immutable retry reuse, and catalog-change reselection metadata.
 
 ## Deviations From Plan
 
-- Plan-ordered remediation, tests, builds, and final source-diff review were not performed because the mandatory subagent infrastructure failed and the workflow invariant makes that failure terminal for this phase.
+- This remediation phase targeted the three independently confirmed defects rather than reimplementing already-present plan features.
+- No external configurator regeneration was attempted because its source is absent and outside this repository, as already documented in the plan and audit.
+- No paid/provider-backed model call was run; all behavior checks use deterministic fake transports or local build/test paths as required.
 
 ## Remaining Risks and Independent Checks Needed
 
-- Re-run the development phase in a runtime where spawned agents can reconstruct the inherited toolset without inheriting an unavailable `workflow_phase_result` tool.
-- Then independently confirm and remediate VF-016 (scope-path symlink containment), VF-017 (exact loaded-Skill path evidence in both extensions), and VF-018 (durable workflow attempt configuration/Skill metadata).
-- After implementation, run all focused scripts, builds, dependency checks, adversarial remediation tests, and final diff checks required by `docs/plan.md`.
-- External workflow configurator parity remains a separate deployment gate if that sidecar is deployed.
+- Independent testing/review should rerun the VF-016/VF-017/VF-018 adversarial reproductions and complete the broader release review; this development phase does not claim that result.
+- A real Pi no-prompt Skill metadata smoke can independently reconfirm the deployed Pi still supplies canonical `sourceInfo.path` metadata.
+- Descriptor-relative validation depends on `/proc/self/fd` or `/dev/fd` availability and intentionally fails closed elsewhere.
+- External workflow configurator schema parity remains a separate deployment gate if that sidecar is deployed.
+- Provider-backed workflow → nested-agent execution remains intentionally untested to avoid paid model calls.
 
 ## Blockers
 
-- **Required subagent unavailable:** `spawn_agent` cannot reconstruct the child toolset because `workflow_phase_result` is inherited but unavailable in the child runtime.
-- **Phase-fatal tool failure:** the workflow-runner invariant requires this phase to end BLOCKED after that failed tool execution.
+None for the in-repository implementation or developer-side verification.

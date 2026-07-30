@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { acquireRunLock, definitionHash, readCheckpoint, releaseRunLock, writeCheckpoint, writeRunArtifact, writeRunArtifactReference } from "../persistence.ts";
-import { selectSkills } from "../skill-selector.ts";
+import { assertLoadedSkills, selectSkills } from "../skill-selector.ts";
 import { validateWorkflow } from "../schema.ts";
 
 const roots: string[] = [];
@@ -67,5 +67,23 @@ describe("workflow durable state and selection", () => {
     const catalog = [{ name: "test", description: "unit testing", filePath: "/tmp/test" }, { name: "docs", description: "Markdown documentation", filePath: "/tmp/docs" }];
     expect(selectSkills(catalog, "run unit testing", undefined).selected[0]?.name).toBe("test");
     expect(selectSkills(catalog, "write Markdown documentation", undefined).selected[0]?.name).toBe("docs");
+  });
+  test("requires exact canonical loaded Skill path evidence", () => {
+    const stateRoot = root();
+    const skillPath = path.join(stateRoot, "SKILL.md");
+    const otherPath = path.join(stateRoot, "OTHER.md");
+    const linkedPath = path.join(stateRoot, "LINK.md");
+    fs.writeFileSync(skillPath, "skill");
+    fs.writeFileSync(otherPath, "other");
+    fs.symlinkSync(skillPath, linkedPath);
+    const selection = selectSkills([{ name: "docs", description: "docs", filePath: skillPath }], "x", ["docs"]);
+    const command = (filePath: string) => ({ name: "docs", source: "skill", sourceInfo: { path: filePath } });
+    expect(() => assertLoadedSkills(selection, [{ name: "docs", source: "skill" }])).toThrow(/path metadata/);
+    expect(() => assertLoadedSkills(selection, [command("relative.md")])).toThrow(/not absolute/);
+    expect(() => assertLoadedSkills(selection, [command(linkedPath)])).toThrow(/non-symlink/);
+    expect(() => assertLoadedSkills(selection, [command(otherPath)])).toThrow(/path mismatch/);
+    expect(() => assertLoadedSkills(selection, [command(skillPath), command(skillPath)])).toThrow(/Duplicate/);
+    expect(() => assertLoadedSkills(selection, [command(skillPath), { name: "extra", source: "skill", sourceInfo: { path: otherPath } }])).toThrow(/outside/);
+    expect(() => assertLoadedSkills(selection, [command(skillPath)])).not.toThrow();
   });
 });

@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { assertEffectiveConfiguration, parseCanonicalModel, parseThinking } from "../model-config.ts";
-import { selectSkills } from "../skill-selector.ts";
+import { assertLoadedSkills, selectSkills } from "../skill-selector.ts";
 import { createSubagentExecutionContext, inspectAgentManifest, parseExecutionContext, serializeExecutionContext } from "../runtime/execution-context.ts";
 
 const catalog = [
@@ -31,6 +32,41 @@ describe("agent configuration and deterministic Skill selection", () => {
   });
   test("rejects startup fallback and clamping", () => {
     expect(() => assertEffectiveConfiguration({ model: "a/b", thinking: "high" }, { model: { provider: "a", id: "c" }, thinkingLevel: "low" })).toThrow(/model mismatch/);
+  });
+  test("requires exact canonical loaded Skill path evidence", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-loaded-skill-"));
+    try {
+      const skillPath = path.join(root, "SKILL.md");
+      const otherPath = path.join(root, "OTHER.md");
+      const linkedPath = path.join(root, "LINK.md");
+      fs.writeFileSync(skillPath, "skill");
+      fs.writeFileSync(otherPath, "other");
+      fs.symlinkSync(skillPath, linkedPath);
+      const selection = selectSkills([{ name: "typescript", description: "TypeScript", filePath: skillPath }], "x", ["typescript"]);
+      const command = (filePath: string) => ({ name: "typescript", source: "skill", sourceInfo: { path: filePath } });
+      expect(() => assertLoadedSkills(selection, [{ name: "typescript", source: "skill" }])).toThrow(/path metadata/);
+      expect(() => assertLoadedSkills(selection, [command("relative.md")])).toThrow(/not absolute/);
+      expect(() => assertLoadedSkills(selection, [command(linkedPath)])).toThrow(/non-symlink/);
+      expect(() => assertLoadedSkills(selection, [command(otherPath)])).toThrow(/path mismatch/);
+      expect(() => assertLoadedSkills(selection, [command(skillPath), command(skillPath)])).toThrow(/Duplicate/);
+      expect(() => assertLoadedSkills(selection, [command(skillPath), { name: "extra", source: "skill", sourceInfo: { path: otherPath } }])).toThrow(/outside/);
+      expect(() => assertLoadedSkills(selection, [command(skillPath)])).not.toThrow();
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+  test("rejects an intermediate Skill-scope symlink outside the trace root", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-scope-symlink-"));
+    try {
+      const traceRoot = path.join(root, "trace");
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(traceRoot);
+      fs.mkdirSync(path.join(outside, "phase"), { recursive: true });
+      fs.symlinkSync(outside, path.join(traceRoot, "phases"));
+      const scopePath = path.join(outside, "phase", "skill-scope.json");
+      const scope = `${JSON.stringify({ version: 1, skills: [] })}\n`;
+      fs.writeFileSync(scopePath, scope);
+      const envelope = { version: 1, traceId: "trace", nodeId: "phase:one", nodeType: "workflow-phase", traceRoot, skillScope: { path: path.join(traceRoot, "phases", "phase", "skill-scope.json"), sha256: createHash("sha256").update(scope).digest("hex") } };
+      expect(() => parseExecutionContext(JSON.stringify(envelope))).toThrow();
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
   test("pins nested Skill scope hashes and supports bounded manifest inspection", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-trace-"));

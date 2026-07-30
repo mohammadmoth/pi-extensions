@@ -82,13 +82,36 @@ export function assertSkillFiles(skills: readonly SkillMetadata[]): void {
   }
 }
 
+function regularCanonicalFile(file: unknown, label: string): { path: string; dev: number; ino: number } {
+  if (typeof file !== "string" || !file || !path.isAbsolute(file)) throw new Error(`${label} path metadata is missing or not absolute`);
+  const resolved = path.resolve(file);
+  const stat = fs.lstatSync(resolved);
+  if (stat.isSymbolicLink() || !stat.isFile() || fs.realpathSync.native(resolved) !== resolved)
+    throw new Error(`${label} path is not a canonical non-symlink file`);
+  return { path: resolved, dev: stat.dev, ino: stat.ino };
+}
+
 export function assertLoadedSkills(selection: SkillSelection, commands: readonly any[]): void {
-  const loaded = new Map(commands.filter((command) => command?.source === "skill").map((command) => [String(command.name).replace(/^skill:/, ""), command]));
+  const expected = new Map<string, SkillMetadata>();
   for (const skill of selection.selected) {
-    const command = loaded.get(skill.name);
-    if (!command) throw new Error(`Selected Skill did not load: ${skill.name}`);
-    const loadedPath = command.sourceInfo?.path;
-    if (loadedPath && path.resolve(loadedPath) !== path.resolve(skill.filePath)) throw new Error(`Loaded Skill path mismatch: ${skill.name}`);
+    if (expected.has(skill.name)) throw new Error(`Ambiguous selected Skill name: ${skill.name}`);
+    expected.set(skill.name, skill);
   }
-  if (loaded.size !== selection.selected.length) throw new Error("Child loaded Skills outside the selected set");
+  const loaded = new Map<string, any>();
+  for (const command of commands.filter((candidate) => candidate?.source === "skill")) {
+    const name = typeof command.name === "string" ? command.name.replace(/^skill:/, "") : "";
+    if (!name) throw new Error("Loaded Skill command is missing a name");
+    if (loaded.has(name)) throw new Error(`Duplicate loaded Skill command: ${name}`);
+    regularCanonicalFile(command.sourceInfo?.path, `Loaded Skill ${name}`);
+    loaded.set(name, command);
+  }
+  for (const [name, skill] of expected) {
+    const command = loaded.get(name);
+    if (!command) throw new Error(`Selected Skill did not load: ${name}`);
+    const intended = regularCanonicalFile(skill.filePath, `Selected Skill ${name}`);
+    const actual = regularCanonicalFile(command.sourceInfo?.path, `Loaded Skill ${name}`);
+    if (actual.path !== intended.path || actual.dev !== intended.dev || actual.ino !== intended.ino)
+      throw new Error(`Loaded Skill path mismatch: ${name}`);
+  }
+  if (loaded.size !== expected.size) throw new Error("Child loaded Skills outside the selected set");
 }

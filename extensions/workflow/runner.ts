@@ -759,6 +759,7 @@ export class WorkflowRunner {
 		let renderTimer: NodeJS.Timeout | undefined;
 		let steeringOpen = false;
 		let steerFailure: Error | undefined;
+		let executionContext: ReturnType<typeof createWorkflowExecutionContext> | undefined;
 		const inFlightSteers = new Set<Promise<void>>();
 		const scheduleRender = () => {
 			const elapsed = Date.now() - lastRenderAt;
@@ -788,12 +789,37 @@ export class WorkflowRunner {
 			if (!parentPersisted) args.push("--no-session");
 			const requestedModel = phase.model ?? workflow.defaults?.model;
 			const requestedThinking = phase.thinking ?? workflow.defaults?.thinking;
+			const requestedTools = phase.tools ?? workflow.defaults?.tools;
 			const configuration = resolveAgentConfiguration({ model: requestedModel, thinking: requestedThinking }, ctx, options.parentThinking);
 			if (configuration.model) args.push("--model", configuration.model);
 			if (configuration.thinking) args.push("--thinking", configuration.thinking);
 			const explicitSkills = phase.skills !== undefined ? phase.skills : workflow.defaults?.skills;
 			const skillSelection = selectSkills(options.trustedSkills, `${workflow.description}\n${phase.id}\n${prompt}`, explicitSkills);
 			assertSkillFiles(skillSelection.selected);
+			const previousAttempt = [...(phaseState.attempts ?? [])].reverse().find((item) => item.attempt < attemptNumber && item.skillSelection);
+			attempt.requestedConfiguration = {
+				...(requestedModel !== undefined ? { model: requestedModel } : {}),
+				...(requestedThinking !== undefined ? { thinking: requestedThinking } : {}),
+				...(explicitSkills !== undefined ? { skills: [...explicitSkills] } : {}),
+				...(requestedTools !== undefined ? { tools: [...requestedTools] } : {}),
+			};
+			attempt.intendedConfiguration = {
+				model: configuration.model,
+				thinking: configuration.thinking,
+				skills: skillSelection.selected.map((skill) => ({ name: skill.name, filePath: path.resolve(skill.filePath) })),
+				tools: [...tools],
+			};
+			attempt.skillSelection = {
+				version: skillSelection.version,
+				mode: skillSelection.mode,
+				selected: skillSelection.selected.map((skill) => ({ name: skill.name, filePath: path.resolve(skill.filePath) })),
+				reasons: [...skillSelection.reasons],
+				rejected: [...skillSelection.rejected],
+				catalogFingerprint: skillSelection.catalogFingerprint,
+				...(previousAttempt?.skillSelection?.catalogFingerprint === skillSelection.catalogFingerprint ? { reusedFromAttempt: previousAttempt.attempt } : {}),
+				...(previousAttempt?.skillSelection && previousAttempt.skillSelection.catalogFingerprint !== skillSelection.catalogFingerprint ? { changedFromAttempt: previousAttempt.attempt } : {}),
+			};
+			this.persist(state);
 			args.push("--no-skills");
 			for (const skill of skillSelection.selected) args.push("--skill", skill.filePath);
 			if (tools.length) args.push("--tools", tools.join(",")); else args.push("--no-tools");
@@ -803,7 +829,14 @@ export class WorkflowRunner {
 			args.push("--append-system-prompt", systemPath);
 			const invocation = this.invocation(args);
 			assertNotAborted(signal);
-			const executionContext = createWorkflowExecutionContext(state.runId, phase.id, attemptNumber, options.trustedSkills, this.stateRoot);
+			executionContext = createWorkflowExecutionContext(state.runId, phase.id, attemptNumber, options.trustedSkills, this.stateRoot);
+			writeRunArtifact(state.runId, `phases/${phase.id}/attempt-${attemptNumber}/node.json`, {
+				...executionContext,
+				status: "starting",
+				requestedConfiguration: attempt.requestedConfiguration,
+				intendedConfiguration: attempt.intendedConfiguration,
+				skillSelection: attempt.skillSelection,
+			}, this.stateRoot);
 			const createdClient = this.createClient(invocation.command, invocation.args, ctx.cwd, buildWorkflowChildEnvironment(process.env, {
 				PI_WORKFLOW_CHILD: "1",
 				PI_WORKFLOW_PARENT_PID: String(process.pid),
@@ -858,6 +891,23 @@ export class WorkflowRunner {
 			this.persist(state);
 			const commandResponse = assertResponse(await createdClient.request({ type: "get_commands" }), "get_commands");
 			assertLoadedSkills(skillSelection, commandResponse.data?.commands ?? []);
+			attempt.effectiveConfiguration = {
+				model: startupState?.model ? `${startupState.model.provider}/${startupState.model.id}` : configuration.model,
+				thinking: startupState?.thinkingLevel ?? configuration.thinking,
+				skills: skillSelection.selected.map((skill) => ({ name: skill.name, filePath: path.resolve(skill.filePath) })),
+				tools: [...tools],
+			};
+			attempt.skillSelection = { ...attempt.skillSelection!, verifiedAt: Date.now() };
+			writeRunArtifact(state.runId, `phases/${phase.id}/attempt-${attemptNumber}/node.json`, {
+				...executionContext,
+				status: "running",
+				requestedConfiguration: attempt.requestedConfiguration,
+				intendedConfiguration: attempt.intendedConfiguration,
+				effectiveConfiguration: attempt.effectiveConfiguration,
+				skillSelection: attempt.skillSelection,
+				sessionFile: attempt.sessionFile,
+			}, this.stateRoot);
+			this.persist(state);
 
 			state.steer = async (text: string) => {
 				if (!steeringOpen) throw new Error(`Phase ${phase.id} is already settled and no longer accepts steering`);

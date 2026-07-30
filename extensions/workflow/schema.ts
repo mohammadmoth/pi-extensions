@@ -117,6 +117,37 @@ export interface PhaseArtifactReference {
 	bytes: number;
 }
 
+export interface PersistedPhaseSkill {
+	name: string;
+	filePath: string;
+}
+
+export interface PhaseSkillSelectionRecord {
+	version: 1;
+	mode: "automatic" | "explicit";
+	selected: PersistedPhaseSkill[];
+	reasons: string[];
+	rejected: string[];
+	catalogFingerprint: string;
+	verifiedAt?: number;
+	reusedFromAttempt?: number;
+	changedFromAttempt?: number;
+}
+
+export interface PhaseConfigurationRecord {
+	model?: string;
+	thinking?: ThinkingLevel;
+	skills?: PersistedPhaseSkill[];
+	tools?: string[];
+}
+
+export interface PhaseRequestedConfiguration {
+	model?: string;
+	thinking?: ThinkingLevel;
+	skills?: string[];
+	tools?: string[];
+}
+
 export interface PhaseAttempt {
 	attempt: number;
 	status: PhaseStatus;
@@ -131,6 +162,10 @@ export interface PhaseAttempt {
 	cursor?: "started" | "prompt-accepted" | "raw-complete" | "validation-failed" | "validated";
 	resultArtifact?: PhaseArtifactReference;
 	outputArtifact?: PhaseArtifactReference;
+	requestedConfiguration?: PhaseRequestedConfiguration;
+	intendedConfiguration?: PhaseConfigurationRecord;
+	effectiveConfiguration?: PhaseConfigurationRecord;
+	skillSelection?: PhaseSkillSelectionRecord;
 }
 
 export interface PhaseRunState {

@@ -416,7 +416,16 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			if (parsed.id === "inspect") {
-				try { const checkpoint = runner.inspectRun(parsed.task ?? ""); const attempts = checkpoint.state.phases.filter((phase) => phase.id !== "report").flatMap((phase) => (phase.attempts ?? []).map((attempt) => `- ${phase.id} attempt ${attempt.attempt}: ${attempt.status}${attempt.supersededAt ? ` (superseded by ${attempt.supersededBy})` : ""}${attempt.sessionFile ? ` — ${attempt.sessionFile}` : ""}`)); pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: `# Workflow run ${checkpoint.runId}\n\nWorkflow: ${checkpoint.workflowId}\nStatus: ${checkpoint.status}\nCurrent phase: ${checkpoint.currentPhaseId ?? "none"}\nTransitions: ${checkpoint.transitionCount}\nDefinition: ${checkpoint.definitionPath}\n\n## Attempts\n${attempts.join("\n") || "None"}`, display: true }, { triggerTurn: false }); }
+				try {
+					const checkpoint = runner.inspectRun(parsed.task ?? "");
+					const attempts = checkpoint.state.phases.filter((phase) => phase.id !== "report").flatMap((phase) => (phase.attempts ?? []).map((attempt) => {
+						const requested = attempt.requestedConfiguration;
+						const effective = attempt.effectiveConfiguration;
+						const skills = attempt.skillSelection?.selected.map((skill) => skill.name).join(", ") || "none";
+						return `- ${phase.id} attempt ${attempt.attempt}: ${attempt.status}${attempt.supersededAt ? ` (superseded by ${attempt.supersededBy})` : ""}${attempt.sessionFile ? ` — ${attempt.sessionFile}` : ""}\n  requested: model=${requested?.model ?? "inherited"}, thinking=${requested?.thinking ?? "inherited"}; effective: model=${effective?.model ?? "none"}, thinking=${effective?.thinking ?? "none"}; skills=${skills}${attempt.skillSelection ? ` (${attempt.skillSelection.mode}, ${attempt.skillSelection.catalogFingerprint.slice(0, 12)})` : " (legacy/unrecorded)"}`;
+					}));
+					pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: `# Workflow run ${checkpoint.runId}\n\nWorkflow: ${checkpoint.workflowId}\nStatus: ${checkpoint.status}\nCurrent phase: ${checkpoint.currentPhaseId ?? "none"}\nTransitions: ${checkpoint.transitionCount}\nDefinition: ${checkpoint.definitionPath}\n\n## Attempts\n${attempts.join("\n") || "None"}`, display: true }, { triggerTurn: false });
+				}
 				catch (error) { pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: error instanceof Error ? error.message : String(error), display: true }, { triggerTurn: false }); }
 				return;
 			}

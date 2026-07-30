@@ -127,6 +127,24 @@ function harness(
 }
 
 describe("workflow state machine", () => {
+	test("persists requested, intended, and verified phase configuration", async () => {
+		const h = harness(() => new FakeClient());
+		const definition = validateWorkflow({ defaults: { thinking: "off", skills: [], tools: ["read"] }, phases: [{ id: "run", prompt: "x" }] }, "/tmp/config.yaml", "global");
+		const state = await h.runner.run({ workflow: definition, input: "x", ctx: h.ctx, displayPanel: false });
+		expect(state.status).toBe("succeeded");
+		const checkpoint = h.runner.inspectRun(state.runId);
+		const attempt = checkpoint.state.phases.find((phase) => phase.id === "run")?.attempts?.[0];
+		expect(attempt?.requestedConfiguration).toEqual({ thinking: "off", skills: [], tools: ["read"] });
+		expect(attempt?.intendedConfiguration).toMatchObject({ thinking: "off", skills: [], tools: ["read"] });
+		expect(attempt?.effectiveConfiguration).toMatchObject({ thinking: "off", skills: [], tools: ["read"] });
+		expect(attempt?.skillSelection).toMatchObject({ version: 1, mode: "explicit", selected: [], catalogFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
+		expect(attempt?.skillSelection?.verifiedAt).toBeNumber();
+		const node = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+		expect(node.requestedConfiguration.thinking).toBe("off");
+		expect(node.effectiveConfiguration.skills).toEqual([]);
+		expect(node.skillSelection.verifiedAt).toBeNumber();
+	});
+
 	test("a failed child tool is a sticky phase/workflow failure", async () => {
 		const h = harness(() => new FakeClient({ messages: textMessages("plausible report"), events: [{ type: "tool_execution_end", toolName: "bash", toolCallId: "b1", isError: true }] }));
 		const state = await h.runner.run({ workflow: workflow(), input: "x", ctx: h.ctx, displayPanel: false });
@@ -310,8 +328,22 @@ describe("workflow state machine", () => {
 		expect(phaseOne.attempts).toHaveLength(2);
 		expect(phaseOne.attempts?.[0]?.supersededBy).toBe(2);
 		expect(phaseOne.attempts?.[1]?.status).toBe("succeeded");
+		expect(phaseOne.attempts?.[1]?.skillSelection?.reusedFromAttempt).toBe(1);
 		expect(fs.existsSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-1", "output.json"))).toBe(true);
 		expect(fs.existsSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-2", "output.json"))).toBe(true);
+	});
+
+	test("records retry reselection when the trusted catalog fingerprint changes", async () => {
+		const definition = workflow();
+		const first = harness(() => new FakeClient({ events: [{ type: "tool_execution_end", toolName: "bash", isError: true }] }));
+		const failed = await first.runner.run({ workflow: definition, input: "x", ctx: first.ctx, trustedSkills: [{ name: "alpha", description: "unrelated alpha", filePath: "/missing/alpha" }], displayPanel: false });
+		expect(failed.status).toBe("failed");
+		const second = harness(() => new FakeClient());
+		const resumed = await second.runner.resume({ runId: failed.runId, workflow: definition, ctx: second.ctx, retry: true, ackSideEffects: true, trustedSkills: [{ name: "beta", description: "unrelated beta", filePath: "/missing/beta" }], displayPanel: false });
+		expect(resumed.status).toBe("succeeded");
+		const attempts = resumed.phases.find((phase) => phase.id === "run")?.attempts;
+		expect(attempts?.[1]?.skillSelection?.changedFromAttempt).toBe(1);
+		expect(attempts?.[1]?.skillSelection?.catalogFingerprint).not.toBe(attempts?.[0]?.skillSelection?.catalogFingerprint);
 	});
 
 	test("resumes durable raw and validated boundaries without another prompt", async () => {
