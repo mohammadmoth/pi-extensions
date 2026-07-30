@@ -10,7 +10,7 @@ import { assertEffectiveConfiguration, resolveAgentConfiguration } from "./model
 import { assertLoadedSkills, assertSkillFiles, selectSkills, type SkillMetadata } from "./skill-selector.ts";
 import { buildWorkflowChildEnvironment } from "./settings.ts";
 import { createWorkflowExecutionContext, serializeWorkflowExecutionContext } from "./execution-context.ts";
-import { acquireRunLock, appendEvent, definitionHash, listCheckpoints, readCheckpoint, readRunArtifact, releaseRunLock, writeCheckpoint, writeRunArtifact, writeRunArtifactReference, type ArtifactReference, type RunLock, type WorkflowCheckpoint } from "./persistence.ts";
+import { acquireRunLock, appendEvent, definitionHash, listCheckpoints, readCheckpoint, readRunArtifact, releaseRunLock, runDirectory, writeCheckpoint, writeRunArtifact, writeRunArtifactReference, type ArtifactReference, type RunLock, type WorkflowCheckpoint } from "./persistence.ts";
 import {
 	CONTEXT_MESSAGE_TYPE,
 	PANEL_ENTRY_TYPE,
@@ -139,6 +139,7 @@ export function snapshotRunState(state: WorkflowRunState, includeLogs = true): O
 		error: state.error ? (includeLogs ? state.error : truncateUtf8(state.error, 2000)) : undefined,
 		startedAt: state.startedAt,
 		endedAt: state.endedAt,
+		parentSessionFile: state.parentSessionFile,
 		composer: "",
 		scrollOffset: state.scrollOffset,
 		focused: false,
@@ -404,25 +405,95 @@ export class WorkflowRunner {
 		this.hooks.onStateChanged?.(ctx, state);
 	}
 
+	private persistTraceManifests(state: WorkflowRunState, workflow: WorkflowDefinition): void {
+		const traceRoot = runDirectory(state.runId, this.stateRoot);
+		const children: Array<Record<string, unknown>> = [];
+		for (const phase of state.phases) {
+			if (phase.id === "report") continue;
+			for (const attempt of phase.attempts ?? []) {
+				const relativePath = `phases/${phase.id}/attempt-${attempt.attempt}/node.json`;
+				const isCurrentAttempt = phase.currentAttempt === attempt.attempt;
+				const status = attempt.supersededAt ? "superseded" : isCurrentAttempt ? phase.status : attempt.status;
+				const context = attempt.trace ?? {
+					version: 1,
+					traceId: state.runId,
+					nodeId: `phase:${phase.id}:attempt:${attempt.attempt}`,
+					parentNodeId: `workflow:${state.runId}`,
+					nodeType: "workflow-phase",
+					traceRoot,
+					workflowRunId: state.runId,
+					workflowPhaseId: phase.id,
+					attempt: attempt.attempt,
+				};
+				writeRunArtifact(state.runId, relativePath, {
+					...context,
+					status,
+					startedAt: attempt.startedAt,
+					endedAt: attempt.endedAt,
+					supersededAt: attempt.supersededAt,
+					supersededBy: attempt.supersededBy,
+					sessionFile: attempt.sessionFile ?? phase.sessionFile,
+					requestedConfiguration: attempt.requestedConfiguration,
+					intendedConfiguration: attempt.intendedConfiguration,
+					effectiveConfiguration: attempt.effectiveConfiguration,
+					skillSelection: attempt.skillSelection,
+					resultArtifact: attempt.resultArtifact,
+					outputArtifact: attempt.outputArtifact,
+					error: attempt.error ?? (isCurrentAttempt ? phase.error : undefined),
+				}, this.stateRoot);
+				children.push({
+					nodeId: context.nodeId,
+					phaseId: phase.id,
+					attempt: attempt.attempt,
+					status,
+					relativePath,
+					sessionFile: attempt.sessionFile ?? phase.sessionFile,
+					resultArtifact: attempt.resultArtifact,
+					outputArtifact: attempt.outputArtifact,
+				});
+			}
+		}
+		writeRunArtifact(state.runId, "node.json", {
+			version: 1,
+			traceId: state.runId,
+			nodeId: `workflow:${state.runId}`,
+			nodeType: "workflow",
+			traceRoot,
+			workflowRunId: state.runId,
+			workflowId: workflow.id,
+			definitionPath: workflow.path,
+			definitionHash: definitionHash(workflow),
+			status: state.status,
+			startedAt: state.startedAt,
+			endedAt: state.endedAt,
+			parentSessionFile: state.parentSessionFile,
+			activePhaseId: state.activePhaseId,
+			children,
+		}, this.stateRoot);
+	}
+
 	private persist(state: WorkflowRunState): void {
 		const sessionSnapshot = snapshotRunState(state, false);
 		const checkpointSnapshot = snapshotRunState(state, true);
 		const snapshot: PersistedRunSnapshot = { version: SNAPSHOT_VERSION, state: sessionSnapshot };
 		this.pi.appendEntry(RUN_STATE_ENTRY, snapshot);
 		const workflow = this.workflowByRun.get(state.runId);
-		if (workflow) writeCheckpoint({
-			version: 1,
-			runId: state.runId,
-			workflowId: workflow.id,
-			definitionPath: workflow.path,
-			definitionHash: definitionHash(workflow),
-			input: state.input,
-			status: state.status,
-			state: checkpointSnapshot,
-			transitionCount: this.transitionCount.get(state.runId) ?? 0,
-			currentPhaseId: state.activePhaseId ?? state.phases.find((phase) => phase.status === "pending")?.id,
-			updatedAt: Date.now(),
-		}, this.stateRoot);
+		if (workflow) {
+			writeCheckpoint({
+				version: 1,
+				runId: state.runId,
+				workflowId: workflow.id,
+				definitionPath: workflow.path,
+				definitionHash: definitionHash(workflow),
+				input: state.input,
+				status: state.status,
+				state: checkpointSnapshot,
+				transitionCount: this.transitionCount.get(state.runId) ?? 0,
+				currentPhaseId: state.activePhaseId ?? state.phases.find((phase) => phase.status === "pending")?.id,
+				updatedAt: Date.now(),
+			}, this.stateRoot);
+			this.persistTraceManifests(state, workflow);
+		}
 	}
 
 	listDurableRuns() { return listCheckpoints(this.stateRoot); }
@@ -537,7 +608,7 @@ export class WorkflowRunner {
 		} : {
 			runId: randomUUID(), workflowId: workflow.id, description: workflow.description, input,
 			status: "pending", phases: workflow.phases.map((phase) => ({ id: phase.id, status: "pending", logs: [] })),
-			selectedPhaseId: workflow.phases[0]?.id, startedAt: Date.now(), composer: "", scrollOffset: 0, focused: false,
+			selectedPhaseId: workflow.phases[0]?.id, startedAt: Date.now(), parentSessionFile: ctx.sessionManager.getSessionFile(), composer: "", scrollOffset: 0, focused: false,
 		};
 		this.workflowByRun.set(state.runId, workflow);
 		this.transitionCount.set(state.runId, resumed?.transitionCount ?? 0);
@@ -830,13 +901,8 @@ export class WorkflowRunner {
 			const invocation = this.invocation(args);
 			assertNotAborted(signal);
 			executionContext = createWorkflowExecutionContext(state.runId, phase.id, attemptNumber, options.trustedSkills, this.stateRoot);
-			writeRunArtifact(state.runId, `phases/${phase.id}/attempt-${attemptNumber}/node.json`, {
-				...executionContext,
-				status: "starting",
-				requestedConfiguration: attempt.requestedConfiguration,
-				intendedConfiguration: attempt.intendedConfiguration,
-				skillSelection: attempt.skillSelection,
-			}, this.stateRoot);
+			attempt.trace = executionContext;
+			this.persist(state);
 			const createdClient = this.createClient(invocation.command, invocation.args, ctx.cwd, buildWorkflowChildEnvironment(process.env, {
 				PI_WORKFLOW_CHILD: "1",
 				PI_WORKFLOW_PARENT_PID: String(process.pid),
@@ -898,15 +964,6 @@ export class WorkflowRunner {
 				tools: [...tools],
 			};
 			attempt.skillSelection = { ...attempt.skillSelection!, verifiedAt: Date.now() };
-			writeRunArtifact(state.runId, `phases/${phase.id}/attempt-${attemptNumber}/node.json`, {
-				...executionContext,
-				status: "running",
-				requestedConfiguration: attempt.requestedConfiguration,
-				intendedConfiguration: attempt.intendedConfiguration,
-				effectiveConfiguration: attempt.effectiveConfiguration,
-				skillSelection: attempt.skillSelection,
-				sessionFile: attempt.sessionFile,
-			}, this.stateRoot);
 			this.persist(state);
 
 			state.steer = async (text: string) => {

@@ -140,9 +140,26 @@ describe("workflow state machine", () => {
 		expect(attempt?.skillSelection).toMatchObject({ version: 1, mode: "explicit", selected: [], catalogFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
 		expect(attempt?.skillSelection?.verifiedAt).toBeNumber();
 		const node = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+		expect(node.status).toBe("succeeded");
 		expect(node.requestedConfiguration.thinking).toBe("off");
 		expect(node.effectiveConfiguration.skills).toEqual([]);
 		expect(node.skillSelection.verifiedAt).toBeNumber();
+		expect(node.resultArtifact).toEqual(attempt?.resultArtifact);
+		expect(node.outputArtifact).toEqual(attempt?.outputArtifact);
+		expect(node.sessionFile).toBe("/tmp/child.jsonl");
+		const rootNode = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "node.json"), "utf8"));
+		expect(rootNode).toMatchObject({
+			nodeId: `workflow:${state.runId}`,
+			nodeType: "workflow",
+			status: "succeeded",
+			parentSessionFile: "/tmp/parent.jsonl",
+		});
+		expect(rootNode.endedAt).toBeNumber();
+		expect(rootNode.children).toEqual([expect.objectContaining({
+			nodeId: "phase:run:attempt:1",
+			status: "succeeded",
+			outputArtifact: attempt?.outputArtifact,
+		})]);
 	});
 
 	test("a failed child tool is a sticky phase/workflow failure", async () => {
@@ -151,6 +168,10 @@ describe("workflow state machine", () => {
 		expect(state.status).toBe("failed");
 		expect(state.error).toMatch(/Tool bash/);
 		expect(state.phases.find((phase) => phase.id === "run")?.status).toBe("failed");
+		const node = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+		expect(node.status).toBe("failed");
+		expect(node.resultArtifact.sha256).toMatch(/^[a-f0-9]{64}$/);
+		expect(JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "node.json"), "utf8")).status).toBe("failed");
 	});
 
 	test("accepts only one correlated terminal structured result", async () => {
@@ -194,6 +215,9 @@ describe("workflow state machine", () => {
 		const state = await h.runner.run({ workflow: workflow(), input: "x", ctx: h.ctx, signal: controller.signal, displayPanel: false });
 		expect(state.status).toBe("aborted");
 		expect(state.phases.find((phase) => phase.id === "run")?.status).toBe("aborted");
+		const node = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+		expect(node.status).toBe("aborted");
+		expect(JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "node.json"), "utf8")).status).toBe("aborted");
 	});
 
 	test("get_state protocol and timeout failures fail the phase", async () => {
@@ -331,6 +355,10 @@ describe("workflow state machine", () => {
 		expect(phaseOne.attempts?.[1]?.skillSelection?.reusedFromAttempt).toBe(1);
 		expect(fs.existsSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-1", "output.json"))).toBe(true);
 		expect(fs.existsSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-2", "output.json"))).toBe(true);
+		const supersededNode = JSON.parse(fs.readFileSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-1", "node.json"), "utf8"));
+		expect(supersededNode).toMatchObject({ status: "superseded", supersededBy: 2 });
+		const retryNode = JSON.parse(fs.readFileSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-2", "node.json"), "utf8"));
+		expect(retryNode.status).toBe("succeeded");
 	});
 
 	test("records retry reselection when the trusted catalog fingerprint changes", async () => {
@@ -365,6 +393,9 @@ describe("workflow state machine", () => {
 			expect(resumed.status).toBe("succeeded");
 			expect(resumedHarness.clients).toHaveLength(0);
 			expect(resumed.phases.find((phase) => phase.id === "run")?.attempts).toHaveLength(1);
+			const terminalNode = JSON.parse(fs.readFileSync(path.join(durableRoot, resumed.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+			expect(terminalNode.status).toBe("succeeded");
+			expect(terminalNode.outputArtifact.sha256).toMatch(/^[a-f0-9]{64}$/);
 		}
 	});
 

@@ -2,82 +2,75 @@
 
 ## Status
 
-**COMPLETE.** Implemented and developer-validated the three current remediation findings (VF-016, VF-017, and VF-018). This status means implementation and developer-side checks completed; independent testing/review has not been rerun and is not claimed.
+**COMPLETE.** Fixed the independently confirmed VF-018 workflow trace-manifest defect and completed all developer-side checks required by `docs/plan.md`. Independent testing/review has not been rerun and is not claimed.
 
 ## Implemented Acceptance Criteria
 
-- Execution-context Skill scopes are opened from a no-follow, descriptor-anchored trace-root walk. Intermediate symlinks and ancestor replacement cannot redirect the validated read outside the trace root; the opened file is owner-checked, bounded, hashed, and parsed from the same descriptor-backed bytes.
-- Both independently deployable extensions now fail closed unless every loaded Skill command has a non-empty absolute path pointing to the exact canonical, regular, non-symlink selected file. Missing/relative/symlinked/mismatched paths, duplicate names, ambiguous expected names, and extra loaded Skills are rejected.
-- Workflow phase attempts now durably retain field-absent-compatible requested, intended, and verified effective model/thinking/Skill/tool configuration, selection reasons/version/fingerprint, and verification time.
-- Phase trace manifests include the same requested/intended/effective configuration and verified Skill-selection metadata before prompting and after startup verification.
-- Retry metadata records whether selection reused an unchanged catalog fingerprint or changed after catalog drift; existing attempt records remain immutable.
-- `/workflow inspect` renders requested/effective model and thinking plus selected Skill mode/fingerprint, while labeling older field-absent attempts as legacy/unrecorded.
+- Every persisted workflow lifecycle boundary now atomically refreshes a versioned workflow-root `node.json` and all known phase-attempt node manifests.
+- Workflow-root manifests carry stable trace/run identity, definition identity, terminal status/timestamps, parent session linkage, active phase, and bounded child-node links.
+- Phase-attempt manifests retain trace context and requested/intended/effective configuration while adding lifecycle status, timestamps, session linkage, immutable result/output artifact references and hashes, errors, and supersession metadata.
+- Successful phase nodes finish as `succeeded` with output linkage; failed and aborted nodes finish with matching terminal states; from-phase history is retained and marked `superseded`; durable raw/validated resume rewrites the same attempt node without another prompt.
+- Trace metadata is persisted in checkpoint attempts so resumed runs can reconstruct terminal manifests without relying on live in-memory context.
+- Existing workflow definitions, runner surfaces, checkpoint authority, event logging, package boundaries, and dependencies remain unchanged.
 
 ## Files Changed
 
-- `extensions/subagents/runtime/execution-context.ts` — descriptor-anchored, no-follow Skill-scope validation.
-- `extensions/subagents/skill-selector.ts` — exact loaded-Skill path and identity verification.
-- `extensions/subagents/tests/config-selection.test.ts` — intermediate-symlink and malformed/exact loaded-Skill regressions.
-- `extensions/workflow/skill-selector.ts` — standalone equivalent exact loaded-Skill verification.
-- `extensions/workflow/schema.ts` — optional durable phase configuration/selection record types.
-- `extensions/workflow/runner.ts` — persist requested/intended/effective configuration, trace metadata, and retry selection provenance.
-- `extensions/workflow/index.ts` — expose persisted configuration in workflow inspection output.
-- `extensions/workflow/tests/persistence-selection.test.ts` — loaded-Skill verification regressions.
-- `extensions/workflow/tests/runner.test.ts` — checkpoint/node metadata and unchanged/changed retry fingerprint coverage.
-- `docs/reports/development.md` — this report.
+- `extensions/workflow/runner.ts` — centralized workflow/phase trace-manifest projection at persistence boundaries, persisted phase trace context and parent session linkage, and removed startup-only node writes.
+- `extensions/workflow/schema.ts` — added optional, backward-compatible phase trace and parent-session fields.
+- `extensions/workflow/tests/runner.test.ts` — added success, failure, abort, resume, artifact-link, workflow-root, and supersession manifest assertions.
+- `docs/reports/development.md` — recorded implementation and validation evidence.
 
 ## Key Design and Dependency Decisions
 
-- Reused the descriptor-relative `/proc/self/fd` or `/dev/fd` pattern already established by workflow persistence instead of adding a filesystem dependency.
-- Kept workflow and subagent verification implementations package-local so each extension remains independently deployable; no cross-extension runtime import was introduced.
-- Compared both canonical paths and filesystem device/inode identity after regular-file/no-symlink checks. Missing path metadata is treated as a Pi compatibility failure rather than accepted by name alone.
-- Added only optional checkpoint fields, preserving reads of existing field-absent checkpoints.
-- Added no dependencies and changed no package or lockfile. Workflow remains pinned solely to `yaml@2.9.0`.
+- Reused `writeRunArtifact`, `runDirectory`, the existing checkpoint snapshots, and the existing sequential `WorkflowRunner`; no second trace or persistence subsystem was added.
+- Kept checkpoint state authoritative. Node manifests remain restart-safe projections refreshed immediately after checkpoint writes.
+- Stored the already validated execution context on each attempt so future resume updates retain the exact trace root and hash-pinned Skill-scope reference.
+- Derived fallback trace identity for field-absent legacy attempts, preserving backward compatibility without rewriting checkpoint versions.
+- Represented from-phase history as `superseded` only in trace projections while retaining the immutable attempt status/history in checkpoints.
+- Added no dependencies and did not change `package.json` or the lockfile. Workflow remains independently deployable with only `yaml@2.9.0`.
 
 ## Tests and Checks Run
 
-Successful commands:
+All commands succeeded:
 
-- Focused subagent remediation test: 7 passed, 0 failed.
-- Focused workflow remediation tests: 24 passed, 0 failed.
+- Focused workflow runner test: `extensions/workflow/tests/run-tests.sh extensions/workflow/tests/runner.test.ts` — 18 passed, 0 failed.
+- `extensions/workflow/tests/run-typecheck.sh` — exit 0.
+- `extensions/workflow/tests/run-tests.sh` — 55 passed, 0 failed.
 - `extensions/subagents/tests/run-typecheck.sh` — exit 0.
-- `extensions/workflow/tests/run-typecheck.sh` — exit 0 (including final rerun).
 - `extensions/subagents/tests/run-tests.sh` — 271 passed, 0 failed.
-- `extensions/workflow/tests/run-tests.sh` — final run: 55 passed, 0 failed.
 - `extensions/subagents/tests/run-nested-env-regression.sh` — 20 passed, 0 failed.
-- `bun build extensions/subagents/index.ts --target=node --packages=external --outfile=<temporary>` — exit 0; temporary bundle removed.
-- `bun build extensions/workflow/index.ts --target=node --packages=external --outfile=<temporary>` — exit 0; temporary bundle removed.
+- `bun build extensions/workflow/index.ts --target=node --packages=external --outfile=/tmp/workflow-build.js` — exit 0; bundle removed.
+- `bun build extensions/subagents/index.ts --target=node --packages=external --outfile=/tmp/subagents-build.js` — exit 0; bundle removed.
 - `npm ls --prefix extensions/workflow --omit=dev` — exit 0; only `yaml@2.9.0`.
+- Real Pi offline/no-session RPC loading smoke for both extension entry points — exit 0 with successful `get_commands`; temporary HOME/output removed.
 - `git diff --check` — exit 0.
-- Residue scan found no test dependency symlinks, run lock directories, or temporary build bundles.
+- Residue inspection found no generated test dependency links beyond the declared workflow package's existing `.bin/yaml`, no extension lock directories, and no temporary build bundles.
 
-One initial workflow typecheck invocation was mistakenly started concurrently with the workflow test script and exited 1 because both scripts attempted to create the same temporary dependency link (`ln: Already exists`). The scripts cleaned the link, and the typecheck was rerun sequentially with exit 0. This was test-harness contention, not a source/typecheck failure.
+Bun 1.3.14 was supplied through `npx --yes -p bun`; `PI_CODING_AGENT_MODULE_DIR` pointed at the installed NVM Pi package. No dependency was installed into the repository.
 
 ## Existing User Changes Preserved
 
-- The checkout was clean before editing: no staged or unstaged changes were present.
+- The original checkout was clean. The only pre-existing modification when the user requested this retry was this phase's earlier blocked development report.
+- No user source changes were present or overwritten.
 - No reset, checkout, commit, branch, worktree, generated dependency installation, or destructive Git operation was performed.
-- Changes remain limited to the planned subagent/workflow source, tests, and this report.
 
 ## Confirmed Remediation Findings Addressed
 
-- **VF-016:** confirmed in the prior parser and fixed with component-wise no-follow descriptor traversal plus a regression proving an intermediate symlink cannot escape the trace root.
-- **VF-017:** confirmed in both duplicated selectors and fixed fail-closed. Both suites now cover missing, relative, symlinked, mismatched, duplicate, extra, and exact loaded paths.
-- **VF-018:** confirmed in `PhaseAttempt`/`runPhase` and fixed in checkpoint attempts, phase node manifests, retry provenance, and inspection rendering. Tests verify successful persistence, immutable retry reuse, and catalog-change reselection metadata.
+- **VF-018:** confirmed against current source. Previously, `createWorkflowExecutionContext` and `runPhase` wrote phase nodes only during creation/startup, leaving successful nodes at `running`, omitting output references, and never creating a workflow-root node.
+- The runner now refreshes root and phase manifests from durable state on every persistence boundary. Tests directly assert terminal success/failure/abort states, root existence and terminal status, result/output hash references, parent/session/child links, durable resume, and from-phase supersession.
 
 ## Deviations From Plan
 
-- This remediation phase targeted the three independently confirmed defects rather than reimplementing already-present plan features.
-- No external configurator regeneration was attempted because its source is absent and outside this repository, as already documented in the plan and audit.
-- No paid/provider-backed model call was run; all behavior checks use deterministic fake transports or local build/test paths as required.
+- This retry implemented only the current independently confirmed remediation defect rather than reimplementing already-present plan features.
+- No external workflow configurator regeneration was attempted because its source remains absent and outside this repository, as documented in the plan and audit.
+- No paid/provider-backed model call was run; deterministic fake transports and offline Pi loading were used as required.
+- The initial required Subagent startup attempt failed because the workflow child could not reconstruct inherited `workflow_phase_result`. After the user explicitly requested another attempt, implementation proceeded directly without retrying/fanning out Subagents.
 
 ## Remaining Risks and Independent Checks Needed
 
-- Independent testing/review should rerun the VF-016/VF-017/VF-018 adversarial reproductions and complete the broader release review; this development phase does not claim that result.
-- A real Pi no-prompt Skill metadata smoke can independently reconfirm the deployed Pi still supplies canonical `sourceInfo.path` metadata.
-- Descriptor-relative validation depends on `/proc/self/fd` or `/dev/fd` availability and intentionally fails closed elsewhere.
-- External workflow configurator schema parity remains a separate deployment gate if that sidecar is deployed.
-- Provider-backed workflow → nested-agent execution remains intentionally untested to avoid paid model calls.
+- Independent testing/review should rerun the original VF-018 reproduction and adversarially inspect terminal manifests across crash boundaries.
+- A provider-backed workflow → phase → nested-agent trace was not run, consistent with the no-paid-call requirement.
+- TUI visual interaction, cross-platform descriptor behavior, exhaustive fsync fault injection, PID-reuse lock behavior, and the external configurator parity gate remain independent release checks.
 
 ## Blockers
 

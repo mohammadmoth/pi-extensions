@@ -148,6 +148,19 @@ export interface PhaseRequestedConfiguration {
 	tools?: string[];
 }
 
+export interface PhaseTraceRecord {
+	version: 1;
+	traceId: string;
+	nodeId: string;
+	parentNodeId?: string;
+	nodeType: "workflow-phase";
+	traceRoot: string;
+	workflowRunId: string;
+	workflowPhaseId: string;
+	attempt: number;
+	skillScope: { path: string; sha256: string };
+}
+
 export interface PhaseAttempt {
 	attempt: number;
 	status: PhaseStatus;
@@ -166,6 +179,7 @@ export interface PhaseAttempt {
 	intendedConfiguration?: PhaseConfigurationRecord;
 	effectiveConfiguration?: PhaseConfigurationRecord;
 	skillSelection?: PhaseSkillSelectionRecord;
+	trace?: PhaseTraceRecord;
 }
 
 export interface PhaseRunState {
@@ -193,6 +207,7 @@ export interface WorkflowRunState {
 	error?: string;
 	startedAt: number;
 	endedAt?: number;
+	parentSessionFile?: string;
 	composer: string;
 	scrollOffset: number;
 	focused: boolean;
