@@ -333,6 +333,19 @@ export interface AgentSnapshot {
   last_task_message: string | null;
   session_file?: string;
   session_dir?: string;
+  requested_model?: string;
+  requested_thinking?: NativeThinkingLevel;
+  intended_model?: string;
+  intended_thinking?: NativeThinkingLevel;
+  effective_model?: string;
+  effective_thinking?: string;
+  requested_skills?: string[];
+  skill_selection?: SkillSelection;
+  effective_skills?: SkillMetadata[];
+  trace_id?: string;
+  node_id?: string;
+  parent_node_id?: string;
+  event_log_path?: string;
 }
 
 export interface SubagentRecord {
@@ -386,6 +399,8 @@ export interface SubagentRecord {
   intendedThinking?: NativeThinkingLevel;
   requestedSkills?: string[];
   skillSelection?: SkillSelection;
+  /** Transient proposed automatic selection; never presented as effective. */
+  pendingSkillSelection?: { token: string; selection: SkillSelection; previousSkills: string[] };
   effectiveSkills?: SkillMetadata[];
   traceId?: string;
   nodeId?: string;

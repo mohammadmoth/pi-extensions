@@ -28,6 +28,7 @@ import {
 	type WorkflowStructuredOutputConfig,
 } from "./schema.ts";
 import { trustedSkillCatalog, type SkillMetadata } from "./skill-selector.ts";
+import { loadWorkflowSettings } from "./settings.ts";
 import {
 	WorkflowRunError,
 	WorkflowRunner,
@@ -424,7 +425,8 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 						const skills = attempt.skillSelection?.selected.map((skill) => skill.name).join(", ") || "none";
 						return `- ${phase.id} attempt ${attempt.attempt}: ${attempt.status}${attempt.supersededAt ? ` (superseded by ${attempt.supersededBy})` : ""}${attempt.sessionFile ? ` — ${attempt.sessionFile}` : ""}\n  requested: model=${requested?.model ?? "inherited"}, thinking=${requested?.thinking ?? "inherited"}; effective: model=${effective?.model ?? "none"}, thinking=${effective?.thinking ?? "none"}; skills=${skills}${attempt.skillSelection ? ` (${attempt.skillSelection.mode}, ${attempt.skillSelection.catalogFingerprint.slice(0, 12)})` : " (legacy/unrecorded)"}`;
 					}));
-					pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: `# Workflow run ${checkpoint.runId}\n\nWorkflow: ${checkpoint.workflowId}\nStatus: ${checkpoint.status}\nCurrent phase: ${checkpoint.currentPhaseId ?? "none"}\nTransitions: ${checkpoint.transitionCount}\nDefinition: ${checkpoint.definitionPath}\n\n## Attempts\n${attempts.join("\n") || "None"}`, display: true }, { triggerTurn: false });
+					const traceNodes = runner.inspectTrace(checkpoint.runId).map((node) => `- ${node.nodeId} ← ${node.parentNodeId ?? "unknown"}: ${node.status ?? "unknown"}${node.sessionFile ? ` — session ${node.sessionFile}` : ""}${node.artifactDirectory ? ` — artifacts ${node.artifactDirectory}` : ""}`);
+					pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: `# Workflow run ${checkpoint.runId}\n\nWorkflow: ${checkpoint.workflowId}\nStatus: ${checkpoint.status}\nCurrent phase: ${checkpoint.currentPhaseId ?? "none"}\nTransitions: ${checkpoint.transitionCount}\nDefinition: ${checkpoint.definitionPath}\n\n## Attempts\n${attempts.join("\n") || "None"}\n\n## Nested agents\n${traceNodes.join("\n") || "None"}`, display: true }, { triggerTurn: false });
 				}
 				catch (error) { pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: error instanceof Error ? error.message : String(error), display: true }, { triggerTurn: false }); }
 				return;
@@ -444,7 +446,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 					const checkpoint = runner.inspectRun(runId);
 					const workflow = findWorkflow(checkpoint.workflowId, cachedDiscovery);
 					const commandSkills = (ctx as any).getSystemPromptOptions?.().skills as any[] | undefined;
-					await runner.resume({ runId, workflow, ctx, retry: parts.includes("--retry"), ackSideEffects: parts.includes("--ack-side-effects"), fromPhase, trustedSkills: commandSkills ? trustedSkillCatalog(commandSkills, ctx.isProjectTrusted()) : cachedTrustedSkills, displayPanel: true });
+					await runner.resume({ runId, workflow, ctx, retry: parts.includes("--retry"), ackSideEffects: parts.includes("--ack-side-effects"), fromPhase, trustedSkills: commandSkills ? trustedSkillCatalog(commandSkills, ctx.isProjectTrusted()) : cachedTrustedSkills, childEnvAllowlist: loadWorkflowSettings(ctx.cwd, ctx.isProjectTrusted()).childEnvAllowlist, terminalRunRetention: loadWorkflowSettings(ctx.cwd, ctx.isProjectTrusted()).terminalRunRetention, displayPanel: true });
 				} catch (error) { pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: error instanceof Error ? error.message : String(error), display: true }, { triggerTurn: false }); }
 				return;
 			}
@@ -467,7 +469,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 				const cleanTask = task.trim();
 				const commandSkills = (ctx as any).getSystemPromptOptions?.().skills as any[] | undefined;
 				const trustedSkills = commandSkills ? trustedSkillCatalog(commandSkills, ctx.isProjectTrusted()) : cachedTrustedSkills;
-				const state = await runner.run({ workflow, input: cleanTask, ctx, trustedSkills, displayPanel: true, recordCommandContext: ctx.mode === "tui" });
+				const state = await runner.run({ workflow, input: cleanTask, ctx, trustedSkills, childEnvAllowlist: loadWorkflowSettings(ctx.cwd, ctx.isProjectTrusted()).childEnvAllowlist, terminalRunRetention: loadWorkflowSettings(ctx.cwd, ctx.isProjectTrusted()).terminalRunRetention, displayPanel: true, recordCommandContext: ctx.mode === "tui" });
 				if (ctx.mode !== "tui") pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: capParentText(`Workflow task:\n${cleanTask}\n\n${state.report ?? buildReport(state)}`), display: true }, { triggerTurn: false });
 			} catch (error) {
 				pi.sendMessage({ customType: INFO_MESSAGE_TYPE, content: error instanceof Error ? error.message : String(error), display: true }, { triggerTurn: false });
@@ -497,7 +499,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 			async execute(_toolCallId, params, signal, onUpdate, toolCtx) {
 				const discovery = discoverWorkflows(toolCtx.cwd, toolCtx.isProjectTrusted());
 				const workflow = findWorkflow(params.workflow, discovery);
-				const state = await runner.run({ workflow, input: params.input, ctx: toolCtx, trustedSkills: cachedTrustedSkills, signal, onUpdate, displayPanel: false });
+				const state = await runner.run({ workflow, input: params.input, ctx: toolCtx, trustedSkills: cachedTrustedSkills, childEnvAllowlist: loadWorkflowSettings(toolCtx.cwd, toolCtx.isProjectTrusted()).childEnvAllowlist, terminalRunRetention: loadWorkflowSettings(toolCtx.cwd, toolCtx.isProjectTrusted()).terminalRunRetention, signal, onUpdate, displayPanel: false });
 				if (state.status !== "succeeded") throw new WorkflowRunError(workflowFailureMessage(state), state);
 				return { content: [{ type: "text", text: state.report ?? buildReport(state) }], details: snapshotRunState(state, false) };
 			},
@@ -525,7 +527,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 				const checkpoint = runner.inspectRun(params.runId);
 				const discovery = discoverWorkflows(toolCtx.cwd, toolCtx.isProjectTrusted());
 				const workflow = findWorkflow(checkpoint.workflowId, discovery);
-				const state = await runner.resume({ runId: params.runId, workflow, ctx: toolCtx, retry: params.retry, ackSideEffects: params.ackSideEffects, fromPhase: params.fromPhase, trustedSkills: cachedTrustedSkills, signal, onUpdate, displayPanel: false });
+				const state = await runner.resume({ runId: params.runId, workflow, ctx: toolCtx, retry: params.retry, ackSideEffects: params.ackSideEffects, fromPhase: params.fromPhase, trustedSkills: cachedTrustedSkills, childEnvAllowlist: loadWorkflowSettings(toolCtx.cwd, toolCtx.isProjectTrusted()).childEnvAllowlist, terminalRunRetention: loadWorkflowSettings(toolCtx.cwd, toolCtx.isProjectTrusted()).terminalRunRetention, signal, onUpdate, displayPanel: false });
 				if (state.status !== "succeeded") throw new WorkflowRunError(workflowFailureMessage(state), state);
 				return { content: [{ type: "text", text: state.report ?? buildReport(state) }], details: snapshotRunState(state, false) };
 			},

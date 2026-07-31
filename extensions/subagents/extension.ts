@@ -24,7 +24,7 @@ import { enterChildMode, openAgentsModal } from "./ui/agents-panel.ts";
 import { registerSubagentTools } from "./tools/register-tools.ts";
 import { currentAgentPath, parseDepthEnv } from "./utils.ts";
 import { trustedSkillCatalog } from "./skill-selector.ts";
-import { inspectAgentManifest } from "./runtime/execution-context.ts";
+import { inspectAgentManifest, parseExecutionContext } from "./runtime/execution-context.ts";
 import {
   ChildLifecycleTokenController,
   encodeLifecycleMarker,
@@ -218,10 +218,12 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", (event) => {
-    state.trustedSkills = trustedSkillCatalog(
+    const admitted = trustedSkillCatalog(
       (event.systemPromptOptions.skills ?? []) as any[],
       state.projectTrusted,
     );
+    const inheritedMaximum = state.isChild ? parseExecutionContext()?.permittedSkills : undefined;
+    state.trustedSkills = inheritedMaximum ?? admitted;
     if (!state.isChild) return;
     childLifecycle!.promotePending();
     return {

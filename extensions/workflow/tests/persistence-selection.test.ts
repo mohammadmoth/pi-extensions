@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { acquireRunLock, definitionHash, readCheckpoint, releaseRunLock, writeCheckpoint, writeRunArtifact, writeRunArtifactReference } from "../persistence.ts";
+import { acquireRunLock, definitionHash, inspectTraceNodes, pruneTerminalRuns, readCheckpoint, releaseRunLock, validateCheckpointForWorkflow, writeCheckpoint, writeRunArtifact, writeRunArtifactReference } from "../persistence.ts";
+import { buildWorkflowChildEnvironment } from "../settings.ts";
 import { assertLoadedSkills, selectSkills } from "../skill-selector.ts";
 import { validateWorkflow } from "../schema.ts";
 
@@ -62,6 +63,62 @@ describe("workflow durable state and selection", () => {
     expect(() => acquireRunLock("run_1", stateRoot)).toThrow(/owned/);
     releaseRunLock(lock);
     expect(() => releaseRunLock(lock)).toThrow();
+  });
+  test("hashes nested path/source semantics but ignores top-level provenance", () => {
+    const first = validateWorkflow({ phases: [{ id: "run", prompt: "x", output: { type: "structured" }, next: [{ if: { field: "meta", equals: { path: "a", source: "one" } }, end: true }] }] }, "/tmp/a.yaml", "global");
+    const changed = validateWorkflow({ phases: [{ id: "run", prompt: "x", output: { type: "structured" }, next: [{ if: { field: "meta", equals: { path: "b", source: "two" } }, end: true }] }] }, "/tmp/a.yaml", "global");
+    const relocated = { ...first, path: "/tmp/other.yaml", source: "project" as const };
+    expect(definitionHash(first)).not.toBe(definitionHash(changed));
+    expect(definitionHash(first)).toBe(definitionHash(relocated));
+  });
+  test("rejects semantic checkpoint corruption before resume mutation", () => {
+    const workflow = validateWorkflow({ phases: [{ id: "run", prompt: "x" }] }, "/tmp/a.yaml", "global");
+    const state: any = { runId: "run_1", workflowId: "a", description: "", input: "x", status: "failed", phases: [{ id: "missing", status: "failed", logs: [] }], startedAt: 1, composer: "", scrollOffset: 0, focused: false };
+    const checkpoint: any = { version: 1, runId: "run_1", workflowId: "a", definitionPath: workflow.path, definitionHash: definitionHash(workflow), input: "x", status: "failed", state, transitionCount: 0, currentPhaseId: "missing", updatedAt: 2 };
+    expect(() => validateCheckpointForWorkflow(checkpoint, workflow)).toThrow(/phase|current/i);
+    checkpoint.state.phases = [{ id: "run", status: "failed", logs: [], currentAttempt: 2, attempts: [{ attempt: 2, status: "succeeded", startedAt: 1, cursor: "started" }, { attempt: 1, status: "failed", startedAt: 2 }] }];
+    checkpoint.currentPhaseId = "run";
+    expect(() => validateCheckpointForWorkflow(checkpoint, workflow)).toThrow(/monotonic|validated/i);
+  });
+  test("retains only newest valid unlocked terminal runs", () => {
+    const stateRoot = root();
+    const checkpoint = (runId: string, status: any, updatedAt: number) => {
+      const state: any = { runId, workflowId: "a", description: "", input: "x", status, phases: [], startedAt: 1, composer: "", scrollOffset: 0, focused: false };
+      writeCheckpoint({ version: 1, runId, workflowId: "a", definitionPath: "/tmp/a.yaml", definitionHash: "a".repeat(64), input: "x", status, state, transitionCount: 0, updatedAt }, stateRoot);
+    };
+    checkpoint("old", "succeeded", 1); checkpoint("new", "failed", 2); checkpoint("active", "running", 3);
+    fs.mkdirSync(path.join(stateRoot, "corrupt")); fs.writeFileSync(path.join(stateRoot, "corrupt", "checkpoint.json"), "{");
+    expect(pruneTerminalRuns(1, stateRoot)).toEqual(["old"]);
+    expect(fs.existsSync(path.join(stateRoot, "new"))).toBe(true);
+    expect(fs.existsSync(path.join(stateRoot, "active"))).toBe(true);
+    expect(fs.existsSync(path.join(stateRoot, "corrupt"))).toBe(true);
+  });
+  test("discovers bounded nested trace lineage without following agent symlinks", () => {
+    const stateRoot = root();
+    writeRunArtifact("run_1", "agents/parent/node.json", { version: 1, nodeId: "agent:parent", parentNodeId: "phase:run:attempt:1", nodeType: "subagent", status: "completed", artifactDirectory: "/tmp/parent" }, stateRoot);
+    writeRunArtifact("run_1", "agents/child/node.json", { version: 1, nodeId: "agent:child", parentNodeId: "agent:parent", nodeType: "subagent", status: "completed", sessionFile: "/tmp/child.jsonl" }, stateRoot);
+    expect(inspectTraceNodes("run_1", stateRoot).map((node) => [node.nodeId, node.parentNodeId])).toEqual([["agent:child", "agent:parent"], ["agent:parent", "phase:run:attempt:1"]]);
+    const outside = path.join(stateRoot, "outside-agent"); fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, "node.json"), "{}");
+    fs.symlinkSync(outside, path.join(stateRoot, "run_1", "agents", "linked"));
+    expect(() => inspectTraceNodes("run_1", stateRoot)).toThrow(/unsafe/i);
+  });
+  test("allows only explicitly named provider environment variables", () => {
+    const env = buildWorkflowChildEnvironment({ HOME: "/tmp/home", FAKE_PROVIDER_TOKEN: "ok", SECRET: "no", NODE_OPTIONS: "--inspect" }, { PI_WORKFLOW_CHILD: "1" }, ["FAKE_PROVIDER_TOKEN", "NODE_OPTIONS"]);
+    expect(env.FAKE_PROVIDER_TOKEN).toBe("ok");
+    expect(env.SECRET).toBeUndefined();
+    expect(env.NODE_OPTIONS).toBeUndefined();
+    expect(env.PI_WORKFLOW_CHILD).toBe("1");
+  });
+  test("fails closed on malformed locks and recovers a validated dead stale owner", () => {
+    const stateRoot = root();
+    const lockDir = path.join(stateRoot, "run_1", "lock");
+    fs.mkdirSync(lockDir, { recursive: true });
+    fs.writeFileSync(path.join(lockDir, "owner.json"), JSON.stringify({ token: "bad", pid: "not-a-pid", hostname: os.hostname(), createdAt: 1 }));
+    expect(() => acquireRunLock("run_1", stateRoot, 5000)).toThrow(/unreadable/);
+    fs.writeFileSync(path.join(lockDir, "owner.json"), JSON.stringify({ token: "00000000-0000-4000-8000-000000000000", pid: 99999999, hostname: os.hostname(), createdAt: Date.now() - 10_000 }));
+    const recovered = acquireRunLock("run_1", stateRoot, 5000);
+    expect(fs.readdirSync(path.join(stateRoot, "run_1")).some((name) => name.startsWith("lock.stale-"))).toBe(true);
+    releaseRunLock(recovered);
   });
   test("automatic selections differ by phase context", () => {
     const catalog = [{ name: "test", description: "unit testing", filePath: "/tmp/test" }, { name: "docs", description: "Markdown documentation", filePath: "/tmp/docs" }];

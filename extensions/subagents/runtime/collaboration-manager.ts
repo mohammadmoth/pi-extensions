@@ -243,13 +243,13 @@ export class CollaborationManager {
           const currentIds = record.skillSelection.selected.map((skill) => `${skill.name}\0${skill.filePath}`).sort();
           const nextIds = next.selected.map((skill) => `${skill.name}\0${skill.filePath}`).sort();
           if (currentIds.length === nextIds.length && currentIds.every((id, index) => id === nextIds[index])) return {};
-          const previousSkills = record.skillSelection.selected.map((skill) => skill.name);
-          record.skillSelection = next;
-          record.effectiveSkills = undefined;
-          appendAgentEvent(record, "skill-selection-changed", { previousSkills, selectedSkills: next.selected.map((skill) => skill.name) });
-          this.tryWriteAgentMetadata(record);
-          this.persistState();
-          return { reconfigure: true };
+          const token = `reconfigure_${makeId()}`;
+          record.pendingSkillSelection = {
+            token,
+            selection: next,
+            previousSkills: record.skillSelection.selected.map((skill) => skill.name),
+          };
+          return { reconfigure: true, token };
         });
       }
       case "interrupt": {
@@ -553,8 +553,10 @@ export class CollaborationManager {
     record.intendedModel = previous.intendedModel;
     record.intendedThinking = previous.intendedThinking;
     record.requestedSkills = previous.requestedSkills;
-    record.skillSelection = previous.skillSelection;
-    record.effectiveSkills = previous.effectiveSkills;
+    const reconfigureToken = typeof payload?.reconfigureToken === "string" ? payload.reconfigureToken : undefined;
+    const stagedSelection = previous.pendingSkillSelection?.token === reconfigureToken ? previous.pendingSkillSelection : undefined;
+    record.skillSelection = stagedSelection?.selection ?? previous.skillSelection;
+    record.effectiveSkills = stagedSelection ? undefined : previous.effectiveSkills;
     record.traceId = previous.traceId;
     record.nodeId = previous.nodeId;
     record.parentNodeId = previous.parentNodeId;
@@ -644,6 +646,14 @@ export class CollaborationManager {
       }
       this.applyChildState(record, childState);
       await client.setSessionName(record.generatedLabel).catch(() => undefined);
+      if (stagedSelection) {
+        record.pendingSkillSelection = undefined;
+        previous.pendingSkillSelection = undefined;
+        try { appendAgentEvent(record, "skill-selection-changed", { previousSkills: stagedSelection.previousSkills, selectedSkills: stagedSelection.selection.selected.map((skill) => skill.name) }); }
+        catch { /* diagnostic logging cannot own lifecycle state */ }
+      }
+      this.state.reloadRecords.set(record.id, record);
+      this.tryWriteAgentMetadata(record);
       this.persistState();
       updateStatus(this.state);
       return {};
@@ -1471,7 +1481,7 @@ export class CollaborationManager {
     record.executionContext = createSubagentExecutionContext(parseExecutionContext(), {
       id: record.id,
       sessionDir,
-      skills: input.skillSelection.selected,
+      skills: this.state.trustedSkills,
       parentNodeId: `agent:${record.parentId ?? record.rootId}`,
     });
     record.traceId = record.executionContext.traceId;
@@ -2452,6 +2462,19 @@ export class CollaborationManager {
         : null,
       session_file: record.sessionFile,
       session_dir: record.sessionDir,
+      requested_model: record.requestedModel,
+      requested_thinking: record.requestedThinking,
+      intended_model: record.intendedModel,
+      intended_thinking: record.intendedThinking,
+      effective_model: record.model,
+      effective_thinking: record.thinkingLevel,
+      requested_skills: record.requestedSkills ? [...record.requestedSkills] : undefined,
+      skill_selection: record.skillSelection,
+      effective_skills: record.effectiveSkills ? [...record.effectiveSkills] : undefined,
+      trace_id: record.traceId,
+      node_id: record.nodeId,
+      parent_node_id: record.parentNodeId,
+      event_log_path: record.eventLogPath,
     };
   }
 
@@ -2664,7 +2687,7 @@ export class CollaborationManager {
   private persistState(): void {
     try {
       this.state.pi.appendEntry(STATE_ENTRY_TYPE, {
-        version: 2,
+        version: 3,
         self: this.state.currentPath,
         timestamp: now(),
         agents: [...this.state.active.values(), ...this.state.history.values()]

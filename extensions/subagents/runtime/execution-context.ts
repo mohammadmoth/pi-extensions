@@ -15,6 +15,8 @@ export interface ExecutionContextEnvelope {
   workflowPhaseId?: string;
   attempt?: number;
   skillScope: { path: string; sha256: string };
+  /** Validated inherited maximum; runtime-only and never serialized. */
+  permittedSkills?: SkillMetadata[];
 }
 
 const ID = /^[A-Za-z0-9:_-]{1,256}$/;
@@ -93,7 +95,14 @@ export function parseExecutionContext(raw = process.env.PI_EXECUTION_CONTEXT): E
     throw new Error("Execution Skill scope hash mismatch");
   const scope = JSON.parse(scopeBytes.toString("utf8"));
   if (scope?.version !== 1 || !Array.isArray(scope.skills) || scope.skills.length > 64) throw new Error("Malformed execution Skill scope");
-  return value;
+  const permittedSkills: SkillMetadata[] = scope.skills.map((skill: unknown) => {
+    if (!skill || typeof skill !== "object" || Array.isArray(skill)) throw new Error("Malformed execution Skill scope entry");
+    const item = skill as Record<string, unknown>;
+    if (typeof item.name !== "string" || !item.name.trim() || typeof item.description !== "string" || typeof item.filePath !== "string" || !path.isAbsolute(item.filePath))
+      throw new Error("Malformed execution Skill scope entry");
+    return { name: item.name, description: item.description, filePath: path.resolve(item.filePath), sourceInfo: item.sourceInfo as SkillMetadata["sourceInfo"] };
+  });
+  return { ...value, permittedSkills };
 }
 
 export function createSubagentExecutionContext(
@@ -102,7 +111,8 @@ export function createSubagentExecutionContext(
 ): ExecutionContextEnvelope {
   const traceRoot = parent?.traceRoot ?? path.dirname(input.sessionDir);
   const scopePath = parent ? path.join(traceRoot, "agents", input.id, "skill-scope.json") : path.join(input.sessionDir, "skill-scope.json");
-  safeWriteJson(scopePath, { version: 1, skills: input.skills.map((skill) => ({ name: skill.name, description: skill.description, filePath: path.resolve(skill.filePath), sourceInfo: skill.sourceInfo })) });
+  const permittedSkills = parent?.permittedSkills ?? input.skills;
+  safeWriteJson(scopePath, { version: 1, skills: permittedSkills.map((skill) => ({ name: skill.name, description: skill.description, filePath: path.resolve(skill.filePath), sourceInfo: skill.sourceInfo })) });
   const context: ExecutionContextEnvelope = {
     version: 1,
     traceId: parent?.traceId ?? input.id,
@@ -127,45 +137,63 @@ export function updateSubagentTraceNode(context: ExecutionContextEnvelope, field
   safeWriteJson(nodePath, { ...context, ...fields, updatedAt: Date.now() });
 }
 
+function readAgentManifestAnchored(root: string, candidate: string): Record<string, unknown> {
+  const resolvedRoot = path.resolve(root);
+  const file = candidate.endsWith(".json") ? path.resolve(candidate) : path.resolve(candidate, "agent.json");
+  if (!contained(resolvedRoot, file)) throw new Error("Agent manifest path escapes the configured artifact root");
+  const relative = path.relative(resolvedRoot, file);
+  const components = relative.split(path.sep);
+  const name = components.pop()!;
+  components.forEach(safeComponent);
+  safeComponent(name);
+  let directoryFd = openDirectoryNoFollow(resolvedRoot);
+  try {
+    for (const component of components) {
+      const next = fs.openSync(descriptorPath(directoryFd, component), DIRECTORY_FLAGS);
+      if (!fs.fstatSync(next).isDirectory()) { fs.closeSync(next); throw new Error("Unsafe agent manifest directory"); }
+      fs.closeSync(directoryFd);
+      directoryFd = next;
+    }
+    const fileFd = fs.openSync(descriptorPath(directoryFd, name), FILE_FLAGS);
+    try {
+      const stat = fs.fstatSync(fileFd);
+      if (!stat.isFile() || stat.size > 256 * 1024) throw new Error("Unsafe agent manifest");
+      const parsed = JSON.parse(fs.readFileSync(fileFd, "utf8")) as Record<string, unknown>;
+      if ((parsed.version !== 2 && parsed.version !== 3) || typeof parsed.agent_id !== "string") throw new Error("Unsupported agent manifest");
+      return parsed;
+    } finally { fs.closeSync(fileFd); }
+  } finally { fs.closeSync(directoryFd); }
+}
+
 export function inspectAgentManifest(root: string, reference: string): Record<string, unknown> {
   const resolvedRoot = path.resolve(root);
-  const candidates: string[] = [];
-  if (path.isAbsolute(reference)) candidates.push(path.resolve(reference));
-  if (fs.existsSync(resolvedRoot)) {
-    for (const session of fs.readdirSync(resolvedRoot).slice(-500)) {
-      const sessionPath = path.join(resolvedRoot, session);
-      let sessionStat: fs.Stats;
-      try { sessionStat = fs.lstatSync(sessionPath); } catch { continue; }
-      if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) continue;
-      for (const agent of fs.readdirSync(sessionPath).slice(-500)) {
-        const file = path.join(sessionPath, agent, "agent.json");
-        if (agent === reference) candidates.push(file);
-        else {
-          try {
-            const stat = fs.lstatSync(file);
-            if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 256 * 1024) continue;
-            const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-            if (parsed.agent_name === reference || parsed.task_name === reference) candidates.push(file);
-          } catch { /* corrupt candidates are not silently selected */ }
+  if (path.isAbsolute(reference)) return readAgentManifestAnchored(resolvedRoot, reference);
+  let rootFd: number;
+  try { rootFd = openDirectoryNoFollow(resolvedRoot); }
+  catch { throw new Error(`Agent manifest not found: ${reference}`); }
+  try {
+    for (const session of fs.readdirSync(descriptorPath(rootFd)).slice(-500)) {
+      safeComponent(session);
+      let sessionFd: number;
+      try { sessionFd = fs.openSync(descriptorPath(rootFd, session), DIRECTORY_FLAGS); }
+      catch { continue; }
+      try {
+        for (const agent of fs.readdirSync(descriptorPath(sessionFd)).slice(-500)) {
+          safeComponent(agent);
+          let parsed: Record<string, unknown>;
+          try { parsed = readAgentManifestAnchored(resolvedRoot, path.join(resolvedRoot, session, agent, "agent.json")); }
+          catch { continue; }
+          if (agent === reference || parsed.agent_name === reference || parsed.task_name === reference) return parsed;
         }
-      }
+      } finally { fs.closeSync(sessionFd); }
     }
-  }
-  for (const candidate of candidates) {
-    const file = candidate.endsWith(".json") ? candidate : path.join(candidate, "agent.json");
-    if (!contained(resolvedRoot, file)) throw new Error("Agent manifest path escapes the configured artifact root");
-    if (!fs.existsSync(file)) continue;
-    const stat = fs.lstatSync(file);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 256 * 1024) throw new Error("Unsafe agent manifest");
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-    if ((parsed.version !== 2 && parsed.version !== 3) || typeof parsed.agent_id !== "string") throw new Error("Unsupported agent manifest");
-    return parsed;
-  }
+  } finally { fs.closeSync(rootFd); }
   throw new Error(`Agent manifest not found: ${reference}`);
 }
 
 export function serializeExecutionContext(context: ExecutionContextEnvelope): string {
-  const encoded = JSON.stringify(context);
+  const { permittedSkills: _permittedSkills, ...wireContext } = context;
+  const encoded = JSON.stringify(wireContext);
   if (Buffer.byteLength(encoded) > 16 * 1024) throw new Error("Execution context exceeds 16 KiB");
   return encoded;
 }

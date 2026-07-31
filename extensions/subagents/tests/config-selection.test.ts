@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { assertEffectiveConfiguration, parseCanonicalModel, parseThinking } from "../model-config.ts";
 import { assertLoadedSkills, selectSkills } from "../skill-selector.ts";
 import { createSubagentExecutionContext, inspectAgentManifest, parseExecutionContext, serializeExecutionContext } from "../runtime/execution-context.ts";
+import { appendAgentEvent } from "../runtime/event-log.ts";
 
 const catalog = [
   { name: "typescript", description: "TypeScript static type checking", filePath: "/tmp/typescript.md" },
@@ -68,6 +69,18 @@ describe("agent configuration and deterministic Skill selection", () => {
       expect(() => parseExecutionContext(JSON.stringify(envelope))).toThrow();
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
+  test("refuses to append events through a symlink", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-event-symlink-"));
+    try {
+      const sessionDir = path.join(root, "session");
+      fs.mkdirSync(sessionDir);
+      const victim = path.join(root, "victim");
+      fs.writeFileSync(victim, "safe");
+      fs.symlinkSync(victim, path.join(sessionDir, "events.jsonl"));
+      expect(() => appendAgentEvent({ id: "agent", sessionDir, status: "running" } as any, "started")).toThrow();
+      expect(fs.readFileSync(victim, "utf8")).toBe("safe");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
   test("pins nested Skill scope hashes and supports bounded manifest inspection", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-trace-"));
     try {
@@ -77,13 +90,20 @@ describe("agent configuration and deterministic Skill selection", () => {
       const sessionRoot = path.join(artifactRoot, "root-id");
       const parentDir = path.join(sessionRoot, "parent");
       const parent = createSubagentExecutionContext(undefined, { id: "parent", sessionDir: parentDir, skills: [{ name: "docs", description: "docs", filePath: skill }] });
-      expect(parseExecutionContext(serializeExecutionContext(parent))?.nodeId).toBe("agent:parent");
+      const parsedParent = parseExecutionContext(serializeExecutionContext(parent));
+      expect(parsedParent?.nodeId).toBe("agent:parent");
+      expect(parsedParent?.permittedSkills?.map((item) => item.name)).toEqual(["docs"]);
       const childDir = path.join(sessionRoot, "child");
-      const child = createSubagentExecutionContext(parent, { id: "child", sessionDir: childDir, skills: [] });
+      const child = createSubagentExecutionContext(parsedParent, { id: "child", sessionDir: childDir, skills: [] });
       fs.mkdirSync(childDir, { recursive: true });
       fs.writeFileSync(path.join(childDir, "agent.json"), JSON.stringify({ version: 3, agent_id: "child", agent_name: "/root/child" }));
       expect(parseExecutionContext(serializeExecutionContext(child))?.parentNodeId).toBe("agent:parent");
       expect(inspectAgentManifest(artifactRoot, "child").agent_id).toBe("child");
+      const outside = path.join(root, "outside-agent");
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, "agent.json"), JSON.stringify({ version: 3, agent_id: "outside", agent_name: "/root/outside" }));
+      fs.symlinkSync(outside, path.join(sessionRoot, "linked"));
+      expect(() => inspectAgentManifest(artifactRoot, "linked")).toThrow(/not found|unsafe/i);
       fs.appendFileSync(child.skillScope.path, "tamper");
       expect(() => parseExecutionContext(serializeExecutionContext(child))).toThrow(/hash mismatch/);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }

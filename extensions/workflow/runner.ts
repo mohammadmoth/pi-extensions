@@ -10,7 +10,7 @@ import { assertEffectiveConfiguration, resolveAgentConfiguration } from "./model
 import { assertLoadedSkills, assertSkillFiles, selectSkills, type SkillMetadata } from "./skill-selector.ts";
 import { buildWorkflowChildEnvironment } from "./settings.ts";
 import { createWorkflowExecutionContext, serializeWorkflowExecutionContext } from "./execution-context.ts";
-import { acquireRunLock, appendEvent, definitionHash, listCheckpoints, readCheckpoint, readRunArtifact, releaseRunLock, runDirectory, writeCheckpoint, writeRunArtifact, writeRunArtifactReference, type ArtifactReference, type RunLock, type WorkflowCheckpoint } from "./persistence.ts";
+import { acquireRunLock, appendEvent, definitionHash, inspectTraceNodes, listCheckpoints, pruneTerminalRuns, readCheckpoint, readRunArtifact, releaseRunLock, runDirectory, validateCheckpointForWorkflow, writeCheckpoint, writeRunArtifact, writeRunArtifactReference, type ArtifactReference, type RunLock, type WorkflowCheckpoint } from "./persistence.ts";
 import {
 	CONTEXT_MESSAGE_TYPE,
 	PANEL_ENTRY_TYPE,
@@ -66,6 +66,8 @@ export interface RunWorkflowOptions {
 	displayPanel?: boolean;
 	recordCommandContext?: boolean;
 	trustedSkills?: SkillMetadata[];
+	childEnvAllowlist?: string[];
+	terminalRunRetention?: number;
 	resumeCheckpoint?: WorkflowCheckpoint;
 	fromPhase?: string;
 }
@@ -77,6 +79,8 @@ export interface ResumeWorkflowOptions {
 	retry?: boolean;
 	ackSideEffects?: boolean;
 	trustedSkills?: SkillMetadata[];
+	childEnvAllowlist?: string[];
+	terminalRunRetention?: number;
 	signal?: AbortSignal;
 	onUpdate?: (result: AgentToolResult<any>) => void;
 	displayPanel?: boolean;
@@ -498,15 +502,18 @@ export class WorkflowRunner {
 
 	listDurableRuns() { return listCheckpoints(this.stateRoot); }
 	inspectRun(runId: string): WorkflowCheckpoint { return readCheckpoint(runId, this.stateRoot); }
+	inspectTrace(runId: string) { return inspectTraceNodes(runId, this.stateRoot); }
 
 	resume(options: ResumeWorkflowOptions): Promise<WorkflowRunState> {
 		const checkpoint = readCheckpoint(options.runId, this.stateRoot);
-		if (checkpoint.workflowId !== options.workflow.id || checkpoint.definitionPath !== options.workflow.path || checkpoint.definitionHash !== definitionHash(options.workflow))
-			throw new WorkflowRunError("Workflow definition changed; refusing resume");
+		try { validateCheckpointForWorkflow(checkpoint, options.workflow); }
+		catch (error) { throw new WorkflowRunError(error instanceof Error ? error.message : String(error)); }
 		if (checkpoint.status === "succeeded") throw new WorkflowRunError("Completed workflow runs cannot be resumed");
 		const resumePhaseId = checkpoint.currentPhaseId ?? options.workflow.phases.find((phase) => checkpoint.state.phases.find((item) => item.id === phase.id)?.status !== "succeeded")?.id;
+		if (!resumePhaseId) throw new WorkflowRunError("Workflow checkpoint has no resumable phase");
 		const resumePhase = checkpoint.state.phases.find((phase) => phase.id === resumePhaseId);
-		const durableAttempt = !options.fromPhase ? [...(resumePhase?.attempts ?? [])].reverse().find((attempt) => (attempt.cursor === "raw-complete" && attempt.resultArtifact) || (attempt.cursor === "validated" && attempt.outputArtifact)) : undefined;
+		const latestAttempt = [...(resumePhase?.attempts ?? [])].filter((attempt) => !attempt.supersededAt).at(-1);
+		const durableAttempt = !options.fromPhase && latestAttempt && ((latestAttempt.cursor === "raw-complete" && latestAttempt.resultArtifact) || (latestAttempt.cursor === "validated" && latestAttempt.outputArtifact)) ? latestAttempt : undefined;
 		if (!durableAttempt && (!options.retry || !options.ackSideEffects)) throw new WorkflowRunError("Retrying an interrupted or failed phase requires --retry and --ack-side-effects because external actions may repeat");
 		if (durableAttempt) {
 			const reference = durableAttempt.cursor === "validated" ? durableAttempt.outputArtifact : durableAttempt.resultArtifact;
@@ -675,7 +682,8 @@ export class WorkflowRunner {
 			while (phase) {
 				assertNotAborted(controller.signal);
 				const phaseState = state.phases.find((item) => item.id === phase!.id)!;
-				const rawCompletedAttempt = resumed && !options.fromPhase ? [...(phaseState.attempts ?? [])].reverse().find((attempt) => (attempt.cursor === "raw-complete" && attempt.resultArtifact) || (attempt.cursor === "validated" && attempt.outputArtifact)) : undefined;
+				const latestAttempt = [...(phaseState.attempts ?? [])].filter((attempt) => !attempt.supersededAt).at(-1);
+				const rawCompletedAttempt = resumed && !options.fromPhase && latestAttempt && ((latestAttempt.cursor === "raw-complete" && latestAttempt.resultArtifact) || (latestAttempt.cursor === "validated" && latestAttempt.outputArtifact)) ? latestAttempt : undefined;
 				let attemptNumber: number;
 				let result: PhaseOutputRecord;
 				if (rawCompletedAttempt) {
@@ -718,7 +726,7 @@ export class WorkflowRunner {
 						this.persist(state);
 						throw error;
 					}
-					result = await this.runPhase({ workflow, phase, phaseState, state, prompt, attemptNumber, ctx, parentTools, parentModel, parentThinking, trustedSkills, signal: controller.signal });
+					result = await this.runPhase({ workflow, phase, phaseState, state, prompt, attemptNumber, ctx, parentTools, parentModel, parentThinking, trustedSkills, childEnvAllowlist: options.childEnvAllowlist, signal: controller.signal });
 				}
 				await new Promise<void>((resolve) => setImmediate(resolve));
 				assertNotAborted(controller.signal);
@@ -764,6 +772,7 @@ export class WorkflowRunner {
 				emitUpdate();
 			} finally {
 				if (ownedLock) { releaseRunLock(ownedLock); this.locks.delete(state.runId); }
+				try { pruneTerminalRuns(options.terminalRunRetention ?? 100, this.stateRoot); } catch { /* retention is best-effort and never changes run outcome */ }
 			}
 			if (options.recordCommandContext && state.report) {
 				this.pi.sendMessage({ customType: CONTEXT_MESSAGE_TYPE, content: capParentText(`Workflow task:\n${input}\n\n${state.report}`), display: false }, { triggerTurn: false });
@@ -808,7 +817,7 @@ export class WorkflowRunner {
 
 	private async runPhase(options: {
 		workflow: WorkflowDefinition; phase: WorkflowPhase; phaseState: PhaseRunState; state: WorkflowRunState; prompt: string; attemptNumber: number;
-		ctx: ExtensionContext; parentTools: string[]; parentModel?: string; parentThinking: ThinkingLevel; trustedSkills: SkillMetadata[]; signal: AbortSignal;
+		ctx: ExtensionContext; parentTools: string[]; parentModel?: string; parentThinking: ThinkingLevel; trustedSkills: SkillMetadata[]; childEnvAllowlist?: string[]; signal: AbortSignal;
 	}): Promise<PhaseOutputRecord> {
 		const { workflow, phase, phaseState, state, prompt, attemptNumber, ctx, signal } = options;
 		assertNotAborted(signal);
@@ -908,7 +917,7 @@ export class WorkflowRunner {
 				PI_WORKFLOW_PARENT_PID: String(process.pid),
 				PI_WORKFLOW_PHASE_OUTPUT_CONFIG: isStructuredOutputConfig(phase.output) ? serializeStructuredOutputConfigForChild(phase.output) : "",
 				PI_EXECUTION_CONTEXT: serializeWorkflowExecutionContext(executionContext),
-			}));
+			}, options.childEnvAllowlist));
 			client = createdClient;
 			this.activeClient = createdClient;
 			steeringOpen = true;

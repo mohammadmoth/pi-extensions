@@ -2154,7 +2154,7 @@ class BrokerServer {
       await this.unloadSafely(target, signal, true);
       const unloaded = this.registry.get(target.path);
       if (!unloaded) throw new Error(`Agent ${target.path} disappeared during follow-up reconfiguration`);
-      await this.reload(unloaded, signal);
+      await this.reload(unloaded, signal, typeof preparation.token === "string" ? preparation.token : undefined);
       const reloaded = this.registry.get(target.path);
       if (!reloaded?.resident || !reloaded.registered)
         throw new Error(`Agent ${target.path} did not reload for follow-up reconfiguration`);
@@ -2703,6 +2703,7 @@ class BrokerServer {
   private async reload(
     target: BrokerAgent,
     signal?: AbortSignal,
+    reconfigureToken?: string,
   ): Promise<void> {
     const staleConnection = this.connections.get(target.path);
     if (staleConnection && !staleConnection.closed) {
@@ -2759,6 +2760,7 @@ class BrokerServer {
           payload: {
             targetId: target.id,
             targetPath: target.path,
+            reconfigureToken,
             broker: { socketPath: this.socketPath, capability, generation },
           },
         },

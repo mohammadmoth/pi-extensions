@@ -33,11 +33,12 @@ export interface WorkflowCheckpoint {
 
 function stable(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stable);
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => key !== "path" && key !== "source").sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, stable(item)]));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, stable(item)]));
   return value;
 }
 export function definitionHash(definition: WorkflowDefinition): string {
-  return createHash("sha256").update(JSON.stringify(stable(definition))).digest("hex");
+  const { path: _path, source: _source, ...semanticDefinition } = definition;
+  return createHash("sha256").update(JSON.stringify(stable(semanticDefinition))).digest("hex");
 }
 export function workflowRunsRoot(root = path.join(getAgentDir(), "workflows", "runs")): string { return root; }
 function assertId(value: string, label: string): void { if (!/^[a-zA-Z0-9_-]{1,128}$/.test(value)) throw new Error(`Invalid ${label}`); }
@@ -231,6 +232,83 @@ export function readCheckpoint(runId: string, root = workflowRunsRoot()): Workfl
   }
   return parsed;
 }
+
+export function validateCheckpointForWorkflow(checkpoint: WorkflowCheckpoint, workflow: WorkflowDefinition): void {
+  if (checkpoint.workflowId !== workflow.id || checkpoint.definitionPath !== workflow.path || checkpoint.definitionHash !== definitionHash(workflow))
+    throw new Error("Workflow definition changed; refusing resume");
+  if (checkpoint.status !== checkpoint.state.status || !Number.isSafeInteger(checkpoint.transitionCount) || checkpoint.transitionCount < 0)
+    throw new Error("Malformed workflow checkpoint state");
+  const expectedIds = workflow.phases.map((phase) => phase.id);
+  if (new Set(expectedIds).size !== expectedIds.length) throw new Error("Workflow definition contains duplicate phase ids");
+  const persisted = checkpoint.state.phases.filter((phase) => phase.id !== "report");
+  if (persisted.length !== expectedIds.length || new Set(persisted.map((phase) => phase.id)).size !== persisted.length || persisted.some((phase) => !expectedIds.includes(phase.id)))
+    throw new Error("Workflow checkpoint phase set does not match the definition");
+  if (checkpoint.currentPhaseId !== undefined && !expectedIds.includes(checkpoint.currentPhaseId))
+    throw new Error("Workflow checkpoint current phase is unknown");
+  let attemptCount = 0;
+  for (const phase of persisted) {
+    let previousAttempt = 0;
+    for (const attempt of phase.attempts ?? []) {
+      if (!Number.isSafeInteger(attempt.attempt) || attempt.attempt <= previousAttempt) throw new Error("Workflow checkpoint attempts are not monotonic");
+      previousAttempt = attempt.attempt;
+      attemptCount++;
+      const hasResult = attempt.resultArtifact !== undefined;
+      const hasOutput = attempt.outputArtifact !== undefined;
+      if ((attempt.cursor === "raw-complete" && !hasResult) || (attempt.cursor === "validated" && (!hasResult || !hasOutput)) || (hasOutput && attempt.cursor !== "validated"))
+        throw new Error("Workflow checkpoint attempt cursor is inconsistent with its artifacts");
+      if (attempt.status === "succeeded" && attempt.cursor !== "validated") throw new Error("Workflow checkpoint succeeded attempt is not validated");
+    }
+    const current = phase.currentAttempt;
+    if (current !== undefined && !(phase.attempts ?? []).some((attempt) => attempt.attempt === current))
+      throw new Error("Workflow checkpoint current attempt is unknown");
+  }
+  if (checkpoint.transitionCount < attemptCount) throw new Error("Workflow checkpoint transition count is nonmonotonic");
+  if (checkpoint.status === "succeeded" && checkpoint.currentPhaseId !== undefined) throw new Error("Completed workflow checkpoint has an active cursor");
+}
+export interface TraceNodeSummary {
+  nodeId: string;
+  parentNodeId?: string;
+  nodeType: string;
+  status?: string;
+  sessionFile?: string;
+  artifactDirectory?: string;
+}
+
+export function inspectTraceNodes(runId: string, root = workflowRunsRoot(), limit = 256): TraceNodeSummary[] {
+  const runFd = openRunDirectory(runId, root, false);
+  let agentsFd: number | undefined;
+  const nodes: TraceNodeSummary[] = [];
+  try {
+    try { agentsFd = openRelativeDirectoryFromFd(runFd, ["agents"], false); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    for (const entry of fs.readdirSync(fdPath(agentsFd)).sort()) {
+      if (nodes.length >= Math.max(1, Math.min(1000, limit))) throw new Error("Workflow trace node limit exceeded");
+      assertSafeName(entry);
+      let agentFd: number;
+      try { agentFd = openRelativeDirectoryFromFd(agentsFd, [entry], false); }
+      catch { throw new Error("Unsafe workflow trace agent directory"); }
+      try {
+        const parsed = JSON.parse(readFileInDirectory(agentFd, "node.json", 256 * 1024).toString("utf8")) as Record<string, unknown>;
+        if (parsed.version !== 1 || typeof parsed.nodeId !== "string" || !/^agent:[A-Za-z0-9_-]{1,256}$/.test(parsed.nodeId) || (parsed.parentNodeId !== undefined && typeof parsed.parentNodeId !== "string") || parsed.nodeType !== "subagent")
+          throw new Error("Malformed workflow trace node");
+        nodes.push({ nodeId: parsed.nodeId, parentNodeId: parsed.parentNodeId as string | undefined, nodeType: parsed.nodeType, status: typeof parsed.status === "string" ? parsed.status : undefined, sessionFile: typeof parsed.sessionFile === "string" ? parsed.sessionFile : undefined, artifactDirectory: typeof parsed.artifactDirectory === "string" ? parsed.artifactDirectory : undefined });
+      } finally { fs.closeSync(agentFd); }
+    }
+  } finally { if (agentsFd !== undefined) fs.closeSync(agentsFd); fs.closeSync(runFd); }
+  const ids = new Set(nodes.map((node) => node.nodeId));
+  if (ids.size !== nodes.length) throw new Error("Duplicate workflow trace node identity");
+  for (const node of nodes) {
+    const seen = new Set<string>([node.nodeId]);
+    let parent = node.parentNodeId;
+    while (parent && ids.has(parent)) {
+      if (seen.has(parent)) throw new Error("Cyclic workflow trace lineage");
+      seen.add(parent);
+      parent = nodes.find((candidate) => candidate.nodeId === parent)?.parentNodeId;
+    }
+  }
+  return nodes;
+}
+
 export function listCheckpoints(root = workflowRunsRoot()): Array<{ checkpoint?: WorkflowCheckpoint; runId: string; error?: string }> {
   let rootFd: number;
   try { rootFd = openPrivateDirectory(root); } catch (error) { return [{ runId: "state-root", error: error instanceof Error ? error.message : String(error) }]; }
@@ -243,38 +321,121 @@ export function listCheckpoints(root = workflowRunsRoot()): Array<{ checkpoint?:
   } finally { fs.closeSync(rootFd); }
   return results;
 }
+function removeDirectoryContentsAnchored(directoryFd: number): void {
+  for (const name of fs.readdirSync(fdPath(directoryFd))) {
+    assertSafeName(name);
+    const itemPath = fdPath(directoryFd, name);
+    const stat = fs.lstatSync(itemPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) { fs.unlinkSync(itemPath); continue; }
+    const childFd = fs.openSync(itemPath, DIRECTORY_FLAGS);
+    try { removeDirectoryContentsAnchored(childFd); } finally { fs.closeSync(childFd); }
+    fs.rmdirSync(itemPath);
+  }
+}
+
+export function pruneTerminalRuns(retain: number, root = workflowRunsRoot(), preserveRunId?: string): string[] {
+  const limit = Math.max(1, Math.min(1000, Math.floor(retain)));
+  let rootFd: number;
+  try { rootFd = openPrivateDirectory(root, false); } catch { return []; }
+  const eligible: Array<{ runId: string; updatedAt: number }> = [];
+  try {
+    for (const runId of fs.readdirSync(fdPath(rootFd)).slice(-2000)) {
+      if (runId === preserveRunId) continue;
+      try {
+        assertId(runId, "run id");
+        const checkpoint = readCheckpoint(runId, root);
+        if (!(["succeeded", "failed", "aborted", "interrupted"] as string[]).includes(checkpoint.status)) continue;
+        let runFd: number | undefined;
+        try {
+          runFd = openRunDirectory(runId, root, false);
+          let owned = false;
+          for (const lockName of ["lock", "lock.acquire"]) {
+            try { const lockFd = openRelativeDirectoryFromFd(runFd, [lockName], false); fs.closeSync(lockFd); owned = true; break; }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") { owned = true; break; } }
+          }
+          if (owned) continue;
+        } finally { if (runFd !== undefined) fs.closeSync(runFd); }
+        eligible.push({ runId, updatedAt: checkpoint.updatedAt });
+      } catch { /* corrupt and unsafe runs are preserved */ }
+    }
+    eligible.sort((a, b) => b.updatedAt - a.updatedAt || b.runId.localeCompare(a.runId));
+    const removed: string[] = [];
+    for (const candidate of eligible.slice(limit)) {
+      let runFd: number;
+      try { runFd = openRelativeDirectoryFromFd(rootFd, [candidate.runId], false); }
+      catch { continue; }
+      try { removeDirectoryContentsAnchored(runFd); } catch { fs.closeSync(runFd); continue; }
+      fs.closeSync(runFd);
+      try { fs.rmdirSync(fdPath(rootFd, candidate.runId)); removed.push(candidate.runId); } catch { /* replacement/active race: preserve */ }
+    }
+    return removed;
+  } finally { fs.closeSync(rootFd); }
+}
+
 export interface RunLock { runId: string; token: string; directory: string; root: string; }
+interface LockOwner { token: string; pid: number; hostname: string; createdAt: number; }
+function parseLockOwner(value: unknown): LockOwner {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Malformed workflow lock owner");
+  const owner = value as Record<string, unknown>;
+  if (typeof owner.token !== "string" || !/^[a-f0-9-]{16,128}$/i.test(owner.token) || !Number.isSafeInteger(owner.pid) || (owner.pid as number) <= 0 || typeof owner.hostname !== "string" || !owner.hostname || !Number.isSafeInteger(owner.createdAt) || (owner.createdAt as number) <= 0)
+    throw new Error("Malformed workflow lock owner");
+  return owner as unknown as LockOwner;
+}
 export function acquireRunLock(runId: string, root = workflowRunsRoot(), staleMs = 30_000): RunLock {
   const resolvedRoot = path.resolve(root);
   const runFd = openRunDirectory(runId, resolvedRoot);
   const token = randomUUID();
+  let acquisitionGuard = false;
   try {
+    try { fs.mkdirSync(fdPath(runFd, "lock.acquire"), { mode: 0o700 }); acquisitionGuard = true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`Workflow run ${runId} lock acquisition is already in progress`);
+      throw error;
+    }
     try { fs.mkdirSync(fdPath(runFd, "lock"), { mode: 0o700 }); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const lockFd = openRelativeDirectoryFromFd(runFd, ["lock"], false);
-      let owner: any;
-      try { owner = JSON.parse(readFileInDirectory(lockFd, "owner.json", 64 * 1024).toString("utf8")); } catch { throw new Error(`Workflow run ${runId} has an unreadable ownership lock`); }
+      let owner: LockOwner;
+      let identity: { dev: number; ino: number };
+      try {
+        owner = parseLockOwner(JSON.parse(readFileInDirectory(lockFd, "owner.json", 64 * 1024).toString("utf8")));
+        const stat = fs.fstatSync(lockFd);
+        identity = { dev: stat.dev, ino: stat.ino };
+      } catch { throw new Error(`Workflow run ${runId} has an unreadable ownership lock`); }
       finally { fs.closeSync(lockFd); }
       const sameHost = owner.hostname === os.hostname();
-      let alive = true; try { process.kill(Number(owner.pid), 0); } catch (failure) { alive = (failure as NodeJS.ErrnoException).code === "EPERM"; }
-      if (!sameHost || alive || Date.now() - Number(owner.createdAt) < Math.max(5000, staleMs)) throw new Error(`Workflow run ${runId} is already owned`);
-      fs.renameSync(fdPath(runFd, "lock"), fdPath(runFd, `lock.stale-${Date.now()}-${randomUUID()}`));
-      fs.mkdirSync(fdPath(runFd, "lock"), { mode: 0o700 });
+      let alive = true; try { process.kill(owner.pid, 0); } catch (failure) { alive = (failure as NodeJS.ErrnoException).code === "EPERM"; }
+      if (!sameHost || alive || Date.now() - owner.createdAt < Math.max(5000, staleMs)) throw new Error(`Workflow run ${runId} is already owned`);
+      const staleName = `lock.stale-${Date.now()}-${randomUUID()}`;
+      fs.renameSync(fdPath(runFd, "lock"), fdPath(runFd, staleName));
+      const claimedFd = openRelativeDirectoryFromFd(runFd, [staleName], false);
+      let claimedMatches = false;
+      try { const stat = fs.fstatSync(claimedFd); claimedMatches = stat.dev === identity.dev && stat.ino === identity.ino; }
+      finally { fs.closeSync(claimedFd); }
+      if (!claimedMatches) {
+        try { fs.renameSync(fdPath(runFd, staleName), fdPath(runFd, "lock")); } catch { /* preserve evidence and fail closed */ }
+        throw new Error(`Workflow run ${runId} lock changed during stale recovery`);
+      }
+      try { fs.mkdirSync(fdPath(runFd, "lock"), { mode: 0o700 }); }
+      catch (error) { throw new Error(`Workflow run ${runId} stale-lock recovery lost exclusivity: ${error instanceof Error ? error.message : String(error)}`); }
     }
     const lockFd = openRelativeDirectoryFromFd(runFd, ["lock"], false);
     try { atomicJsonInDirectory(lockFd, "owner.json", { token, pid: process.pid, hostname: os.hostname(), createdAt: Date.now() }); }
     finally { fs.closeSync(lockFd); }
-  } finally { fs.closeSync(runFd); }
+  } finally {
+    if (acquisitionGuard) try { fs.rmdirSync(fdPath(runFd, "lock.acquire")); } catch { /* a leftover guard fails future acquisition closed */ }
+    fs.closeSync(runFd);
+  }
   return { runId, token, directory: path.join(runDirectory(runId, resolvedRoot), "lock"), root: resolvedRoot };
 }
 export function releaseRunLock(lock: RunLock): void {
   const runFd = openRunDirectory(lock.runId, lock.root, false);
   try {
     const lockFd = openRelativeDirectoryFromFd(runFd, ["lock"], false);
-    let owner: any;
+    let owner: LockOwner;
     try {
-      owner = JSON.parse(readFileInDirectory(lockFd, "owner.json", 64 * 1024).toString("utf8"));
+      owner = parseLockOwner(JSON.parse(readFileInDirectory(lockFd, "owner.json", 64 * 1024).toString("utf8")));
       if (owner.token !== lock.token) throw new Error("Workflow lock ownership changed; refusing release");
       fs.unlinkSync(fdPath(lockFd, "owner.json"));
     } finally { fs.closeSync(lockFd); }

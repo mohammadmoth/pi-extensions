@@ -74,7 +74,13 @@ Child sessions may persist when the parent session persists; ephemeral parents k
 
 ## Security and limitations
 
-Project trust, configured tool names, prompts, and Skills are not a sandbox. A phase with mutation-capable tools can change files, and all phase processes run with the user's OS permissions. Skill selection grants neither tools nor OS permissions. Child environments use a narrow allowlist; custom providers may require explicit supported credential configuration. Persistence resolves each path component without following symlinks and performs writes through anchored directory descriptors; platforms without descriptor-relative filesystem access fail closed. Use an isolated worktree/container for an enforceable boundary. Review trusted project workflow files before running them. Native model/thinking and `--no-skills`/`--skill` verification is tested against Pi 0.82.1.
+Project trust, configured tool names, prompts, and Skills are not a sandbox. A phase with mutation-capable tools can change files, and all phase processes run with the user's OS permissions. Skill selection grants neither tools nor OS permissions. Child environments use a narrow allowlist. Environment-authenticated custom providers must add only the required variable names to global `~/.pi/agent/settings.json`; project settings cannot broaden this capability:
+
+```json
+{ "workflow": { "childEnvAllowlist": ["ACME_PROVIDER_TOKEN"], "terminalRunRetention": 100 } }
+```
+
+Names must be uppercase environment identifiers. Loader controls (`NODE_OPTIONS`, `NODE_PATH`, preload variables), broker/workflow controls, and `PI_EXECUTION_CONTEXT` are always blocked. `terminalRunRetention` is clamped to 1–1000; trusted project settings may only lower the global value. Cleanup retains the newest validated, unlocked terminal run directories and preserves active, locked, corrupt, or unsafe evidence. Persistence resolves each path component without following symlinks and performs writes through anchored directory descriptors; platforms without descriptor-relative filesystem access fail closed. Use an isolated worktree/container for an enforceable boundary. Review trusted project workflow files before running them. Native model/thinking and `--no-skills`/`--skill` verification is tested against Pi 0.82.1.
 
 ## Install, test, and deploy
 
