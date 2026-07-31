@@ -58,11 +58,69 @@ describe("workflow durable state and selection", () => {
     fs.writeFileSync(path.join(stateRoot, "run_1", reference.relativePath), "{}\n");
     expect(() => readCheckpoint("run_1", stateRoot)).toThrow(/integrity mismatch/);
   });
+  test("rejects illegal checkpoint enums and cross-attempt artifacts without mutation", () => {
+    const stateRoot = root();
+    const workflow = validateWorkflow({ phases: [{ id: "one", prompt: "x" }] }, "/tmp/a.yaml", "global");
+    const reference = writeRunArtifactReference("run_1", "phases/one/attempt-1/output.json", { version: 1, phaseId: "wrong", attempt: 99, output: "ok" }, stateRoot);
+    const state: any = { runId: "run_1", workflowId: "a", description: "", input: "x", status: "bogus", phases: [{ id: "one", status: "bogus", logs: [], attempts: [{ attempt: 1, status: "bogus", startedAt: 1, cursor: "bogus", outputArtifact: reference }] }], startedAt: 1, composer: "", scrollOffset: 0, focused: false };
+    const checkpoint: any = { version: 1, runId: "run_1", workflowId: "a", definitionPath: workflow.path, definitionHash: definitionHash(workflow), input: "x", status: "bogus", state, transitionCount: 1, currentPhaseId: "one", updatedAt: 2 };
+    writeCheckpoint(checkpoint, stateRoot);
+    const checkpointPath = path.join(stateRoot, "run_1", "checkpoint.json");
+    const before = fs.readFileSync(checkpointPath);
+    expect(() => readCheckpoint("run_1", stateRoot)).toThrow(/malformed/i);
+    expect(() => validateCheckpointForWorkflow(checkpoint, workflow)).toThrow(/malformed|invalid/i);
+    expect(fs.readFileSync(checkpointPath)).toEqual(before);
+    checkpoint.status = state.status = "failed";
+    state.phases[0].status = "failed";
+    state.phases[0].attempts[0].status = "failed";
+    state.phases[0].attempts[0].cursor = "started";
+    writeCheckpoint(checkpoint, stateRoot);
+    const mismatchedBefore = fs.readFileSync(checkpointPath);
+    expect(() => readCheckpoint("run_1", stateRoot)).toThrow(/artifact identity/i);
+    expect(fs.readFileSync(checkpointPath)).toEqual(mismatchedBefore);
+  });
   test("locks have token-safe exclusive ownership", () => {
     const stateRoot = root(); const lock = acquireRunLock("run_1", stateRoot);
     expect(() => acquireRunLock("run_1", stateRoot)).toThrow(/owned/);
     releaseRunLock(lock);
     expect(() => releaseRunLock(lock)).toThrow();
+  });
+  test("serializes stale acquisition-guard recovery and preserves evidence", () => {
+    const stateRoot = root();
+    const guard = path.join(stateRoot, "run_1", "lock.acquire");
+    fs.mkdirSync(guard, { recursive: true });
+    const old = new Date(Date.now() - 10_000); fs.utimesSync(guard, old, old);
+    const recovered = acquireRunLock("run_1", stateRoot, 5000);
+    // A second contender observes the durable owner, never a gap between guard removal/recreation.
+    expect(() => acquireRunLock("run_1", stateRoot, 5000)).toThrow(/owned/);
+    releaseRunLock(recovered);
+    expect(fs.readdirSync(guard)).toEqual([]);
+
+    fs.writeFileSync(path.join(guard, "owner.json"), JSON.stringify({ token: "00000000-0000-4000-8000-0000dead0000", pid: 99999999, hostname: os.hostname(), createdAt: Date.now() - 10_000 }));
+    const staleRecovered = acquireRunLock("run_1", stateRoot, 5000);
+    expect(fs.readdirSync(guard).some((name) => /^owner\.stale-[a-f0-9-]+\.json$/i.test(name))).toBe(true);
+    releaseRunLock(staleRecovered);
+
+    fs.writeFileSync(path.join(guard, "owner.json"), JSON.stringify({ token: "00000000-0000-4000-8000-000000000000", pid: process.pid, hostname: os.hostname(), createdAt: Date.now() - 10_000 }));
+    expect(() => acquireRunLock("run_1", stateRoot, 5000)).toThrow(/acquisition is already in progress/);
+    fs.unlinkSync(path.join(guard, "owner.json"));
+
+    fs.writeFileSync(path.join(guard, "owner.json"), JSON.stringify({ token: "00000000-0000-4000-8000-000000000000", pid: 99999999, hostname: "other-host", createdAt: Date.now() - 10_000 }));
+    expect(() => acquireRunLock("run_1", stateRoot, 5000)).toThrow(/acquisition is already in progress/);
+    fs.unlinkSync(path.join(guard, "owner.json"));
+
+    fs.writeFileSync(path.join(guard, "owner.json"), "{ bad");
+    expect(() => acquireRunLock("run_1", stateRoot, 5000)).toThrow(/malformed|unreadable/i);
+  });
+  test("release retries a matching acquisition lease retained after durable ownership", () => {
+    const stateRoot = root();
+    const lock = acquireRunLock("run_1", stateRoot);
+    const guard = path.join(stateRoot, "run_1", "lock.acquire");
+    // This is the recoverable on-disk state if post-durable guard cleanup faults.
+    fs.writeFileSync(path.join(guard, "owner.json"), JSON.stringify({ token: lock.token, pid: process.pid, hostname: os.hostname(), createdAt: Date.now() }));
+    releaseRunLock(lock);
+    expect(fs.existsSync(path.join(stateRoot, "run_1", "lock"))).toBe(false);
+    expect(fs.existsSync(path.join(guard, "owner.json"))).toBe(false);
   });
   test("hashes nested path/source semantics but ignores top-level provenance", () => {
     const first = validateWorkflow({ phases: [{ id: "run", prompt: "x", output: { type: "structured" }, next: [{ if: { field: "meta", equals: { path: "a", source: "one" } }, end: true }] }] }, "/tmp/a.yaml", "global");

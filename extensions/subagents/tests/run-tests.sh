@@ -6,14 +6,15 @@ extension_dir="$(cd "$here/.." && pwd)"
 pi_root="${PI_CODING_AGENT_MODULE_DIR:-$HOME/.local/lib/node_modules/@earendil-works/pi-coding-agent}"
 modules="$extension_dir/node_modules"
 
-# Test processes must never inherit a live collaboration identity, capability,
-# depth, path, or future PI_SUBAGENT_* control variable from the invoking Pi.
-for variable in "${!PI_SUBAGENT_@}"; do
+# Test processes must never inherit live collaboration, workflow, or trace
+# controls. Individual tests add explicit fixture contexts only after startup.
+for variable in "${!PI_SUBAGENT_@}" "${!PI_WORKFLOW_@}"; do
   unset "$variable"
 done
+unset PI_EXECUTION_CONTEXT
 if [[ "${SUBAGENTS_TEST_ASSERT_CLEAN_ENV:-0}" == "1" ]] &&
-   compgen -e PI_SUBAGENT_ >/dev/null; then
-  echo "Failed to sanitize inherited PI_SUBAGENT_* test environment" >&2
+   { [[ -v PI_EXECUTION_CONTEXT ]] || compgen -e PI_SUBAGENT_ >/dev/null || compgen -e PI_WORKFLOW_ >/dev/null; }; then
+  echo "Failed to sanitize inherited PI_SUBAGENT_*, PI_WORKFLOW_*, or PI_EXECUTION_CONTEXT test controls" >&2
   exit 2
 fi
 

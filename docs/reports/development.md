@@ -2,83 +2,107 @@
 
 ## Status
 
-**COMPLETE.** Confirmed and remediated the current findings in `docs/reports/review.md`. Developer-side checks pass; independent testing and review are not claimed.
+**COMPLETE.** The verified testing failures were remediated, independently re-verified, and all developer-side release checks passed. The repository is ready to transition directly to independent testing.
+
+## Entry Reason
+
+The user requested a direct transition to testing. Current `docs/reports/testing.md` nevertheless contained three authoritative blocking findings (VF-015 through VF-017), so this development entry remediated only those verified defects before transition. The earlier review findings were already addressed at current HEAD.
 
 ## Implemented Acceptance Criteria
 
-- Workflow stale-lock recovery validates owner metadata, serializes acquisition with an exclusive guard, and checks directory identity so a replacement live lock cannot be mistaken for the inspected stale lock.
-- Resume considers only the latest non-superseded attempt for the current phase visit; older loop outputs cannot bypass retry acknowledgment.
-- Definition hashes omit only top-level provenance and retain all nested `path`/`source` semantics.
-- Resume validates checkpoint phase sets, cursors, attempts, transitions, status, and artifact relationships before mutation.
-- Persistent-agent Skill changes are staged under an operation token and committed only after reload and native Skill verification.
-- Nested agents consume the hash-pinned inherited maximum Skill catalog and propagate that maximum while loading only their selected subset.
-- Version-3 Subagent snapshots preserve requested/intended/effective model, thinking, Skills, and trace metadata while field-absent older snapshots remain readable.
-- Workflow inspection performs bounded no-follow discovery of nested agent manifests and exposes parent/session/artifact links.
-- Global workflow settings support a bounded provider credential-name allowlist; project settings cannot broaden child environment capability.
-- Subagent event writes and manifest inspection use descriptor-anchored, no-follow traversal.
-- Validated unlocked terminal workflow runs have configurable bounded retention; active, locked, corrupt, and unsafe evidence is preserved.
+- Workflow checkpoint reads now reject illegal workflow, phase, and attempt statuses/cursors.
+- Hash-valid result/output artifacts are validated for protocol version, owning phase, attempt number, and required payload shape before resume can acquire a lock or mutate state.
+- Rejected checkpoints and artifacts remain unchanged as evidence.
+- Workflow lock acquisition uses private descriptor-anchored owner and recovery leases with complete owner validation, conservative same-host/dead-PID/stale-age proof, serialized recovery, and inode identity verification.
+- Concurrent stale recovery produces one owner; live, young, remote-host, malformed, or replaced leases fail closed.
+- Acquisition-lease cleanup failure after durable lock creation cannot hide the caller's ownership token; release retries token-matched cleanup.
+- Empty persistent acquisition directories do not incorrectly exempt terminal runs from retention.
+- All five authoritative test/typecheck runners strip inherited `PI_EXECUTION_CONTEXT`, every `PI_WORKFLOW_*`, and every `PI_SUBAGENT_*` control before loading extension or test code.
+- Runner regressions verify the sanitized environment while permitting individual tests to add explicit fixture contexts after startup.
 
 ## Files Changed
 
-- `extensions/workflow/persistence.ts`, `runner.ts`, `settings.ts`, `index.ts` — lock, hash, checkpoint, resume, trace inspection, environment settings, and retention remediation.
-- `extensions/workflow/tests/persistence-selection.test.ts` — regressions for semantic hashes, corrupt checkpoints, stale/malformed locks, retention, trace symlinks, and environment filtering.
-- `extensions/workflow/README.md`, `DEPLOYMENT.md`, `AUDIT.md` — provider allowlist and retention operation guidance.
-- `extensions/subagents/runtime/collaboration-manager.ts`, `root-tree-broker.ts`, `execution-context.ts`, `event-log.ts`, `turn-controller.ts`, `extension.ts`, and `types.ts` — transactional Skill reconfiguration, inherited scope, durable history, and anchored filesystem access.
-- `extensions/subagents/tests/config-selection.test.ts`, `state-foundation.test.ts` — inherited scope, symlink, event-log, and history round-trip regressions.
+- `extensions/workflow/persistence.ts` — strict persisted-state/artifact validation and crash-safe acquisition/recovery leases.
+- `extensions/workflow/tests/persistence-selection.test.ts` — invalid enum/artifact, no-mutation, stale/live/remote/malformed lease, exclusivity, cleanup retry, and retention regressions.
+- `extensions/workflow/tests/run-tests.sh`
+- `extensions/workflow/tests/run-typecheck.sh`
+- `extensions/workflow/tests/runner-environment.test.ts` (new)
+- `extensions/subagents/tests/run-tests.sh`
+- `extensions/subagents/tests/run-typecheck.sh`
+- `extensions/subagents/tests/run-nested-env-regression.sh`
+- `extensions/subagents/tests/runner-environment.test.ts`
 - `docs/reports/development.md` — this report.
+
+## Subagents Used and Workstream Ownership
+
+All agents used `openai-codex/gpt-5.6-terra` with medium thinking.
+
+| Agent | Role and scope | Result | Affected files |
+|---|---|---|---|
+| `/root/investigate_current_state` | Read-only plan/current-state investigation | Confirmed VF-015–VF-017 remained and identified exact workstreams | None |
+| `/root/fix_workflow_persistence` | Initial VF-015/VF-016 implementation | Added strict validation and first guard recovery implementation; focused checks passed | Workflow persistence and persistence tests |
+| `/root/isolate_test_controls` | VF-017 implementation | Sanitized all five runners and added environment regressions | Subagent/workflow test runners and environment tests |
+| `/root/verify_remediation` | Independent read-only verification | Passed VF-015/VF-017; found an unsafe replacement/cleanup race in the first VF-016 fix | None |
+| `/root/investigate_guard_race` | Focused read-only race investigation | Produced identity-checked persistent lease design and exact acceptance criteria | None |
+| `/root/fix_guard_race` | Focused VF-016 remediation | Implemented serialized, identity-checked leases and cleanup-safe ownership | Workflow persistence and persistence tests |
+| `/root/reverify_guard_and_full_diff` | Final independent read-only verification | PASS; two-process stale recovery produced exactly one owner | None |
+
+No required agent remains running or failed without handling.
 
 ## Key Design and Dependency Decisions
 
-- Extended the existing broker, collaboration manager, workflow runner, and persistence abstractions; no replacement lifecycle authority was introduced.
-- Kept workflow and Subagents independently deployable with no runtime imports between them.
-- Used only Node built-ins for locking, hashing, descriptor-relative access, settings, and retention. No dependency or package manifest change was required; workflow remains pinned to `yaml@2.9.0`.
-- Global settings alone may broaden the workflow child environment. Trusted project settings may only narrow terminal-run retention.
-- Diagnostic event failures remain non-authoritative and cannot commit or roll back child capability state.
+- Extended the existing workflow persistence and lock authority rather than introducing a second runner or lock manager.
+- Kept acquisition evidence in a persistent private `lock.acquire` directory; exclusive owner/recovery lease files, not directory replacement, define ownership.
+- Used existing descriptor-relative/no-follow helpers and Node built-ins only. No dependency, manifest, or lockfile changes were needed.
+- Test runner sanitization occurs at process boundaries; tests may still establish explicit isolated fixture contexts afterward.
+- All authoritative scripts were run sequentially because they deliberately guard temporary `node_modules` symlinks against concurrent use.
 
 ## Tests and Checks Run
 
-Successful current-tree checks:
+Final current-tree checks all passed:
 
 - `extensions/subagents/tests/run-typecheck.sh` — exit 0.
-- `extensions/subagents/tests/run-tests.sh` — 274 passed, 0 failed.
-- `extensions/subagents/tests/run-nested-env-regression.sh` — 20 passed, 0 failed.
+- `extensions/subagents/tests/run-tests.sh` — **274 passed, 0 failed**, 18,571 assertions.
+- `extensions/subagents/tests/run-nested-env-regression.sh` — **20 passed, 0 failed**, 10,123 assertions.
 - `extensions/workflow/tests/run-typecheck.sh` — exit 0.
-- `extensions/workflow/tests/run-tests.sh` — 61 passed, 0 failed.
-- Both documented Bun entry-point builds — exit 0; temporary bundles removed.
+- `extensions/workflow/tests/run-tests.sh` — **65 passed, 0 failed**, 242 assertions.
+- `bun build extensions/subagents/index.ts --target=node --packages=external --outfile=/tmp/subagents-build.js` — exit 0; temporary bundle removed.
+- `bun build extensions/workflow/index.ts --target=node --packages=external --outfile=/tmp/workflow-build.js` — exit 0; temporary bundle removed.
 - `npm ls --prefix extensions/workflow --omit=dev` — exit 0; only `yaml@2.9.0`.
 - `git diff --check` and `git diff --cached --check` — exit 0.
-- Final searches found no host-only workflow test fixtures or cross-extension runtime imports.
+- Independent isolated two-process stale-lease probe — exactly one acquisition succeeded; the contender refused as already owned, with one durable owner and preserved stale evidence.
+- Final residue inspection found no build bundles, test `node_modules` links, or repository lock-acquisition artifacts.
 
-Bun 1.3.14 was supplied through `npx --yes -p bun`; `PI_CODING_AGENT_MODULE_DIR` pointed to the installed NVM Pi package. The first direct typecheck attempts exited 127 because Bun is not on `PATH`; both were rerun through the documented `npx` workaround and succeeded. No repository dependency was installed.
+Bun 1.3.14 was supplied with `npx --yes -p bun`; `PI_CODING_AGENT_MODULE_DIR` used the installed NVM Pi package. No repository dependency was installed.
 
 ## Existing User Changes Preserved
 
-- The working tree was clean before this remediation; the branch was already one commit ahead of its remote.
-- No reset, checkout, commit, branch, worktree, or destructive Git operation was used.
-- The pre-existing ignored `extensions/workflow/node_modules` installation was not modified or removed.
+- The working tree was clean at entry; the branch was already three commits ahead of its remote.
+- Pre-existing baseline-range changes to `.gitignore` and `LICENSE` were not modified or reverted.
+- No reset, checkout, commit, branch, worktree, dependency installation, or destructive Git operation was used.
+- The ignored workflow dependency installation was not changed.
 
-## Confirmed Remediation Findings Addressed
+## Verified Testing Findings Addressed
 
-- **CR-001–CR-004:** stale lock exclusivity, latest-attempt resume, semantic definition hashing, and fail-closed checkpoint validation.
-- **CR-005–CR-008:** transactional persistent Skill reload, inherited maximum Skill scope, version-3 history metadata, and restart-safe nested trace inspection.
-- **CR-009:** supported global custom-provider environment allowlisting with immutable blocked controls.
-- **CR-010–CR-011:** no-follow Subagent event logging and manifest inspection.
-- **CR-012:** bounded terminal-run retention with safety exclusions.
+- **VF-015:** strict checkpoint enum/state validation and artifact envelope ownership/shape checks now fail closed without mutation.
+- **VF-016:** acquisition guards are recoverable after a proven dead stale owner while retaining exclusivity, replacement identity safety, and reachable durable ownership.
+- **VF-017:** authoritative runners cannot attach fake fixtures to an invoking live workflow/subagent trace.
 
-Each report item was confirmed against the current source before editing. `docs/reports/testing.md` was treated only as prior evidence; no independent verification claim is made.
+## Verified Review Findings Addressed
+
+The current source already contained the prior CR-001 through CR-012 remediation documented by the preceding development report. This entry preserved those changes. The new VF-015/VF-016 corrections strengthen CR-001/CR-004 persistence guarantees; VF-017 closes the remaining trace-residue failure.
 
 ## Deviations From Plan
 
-- No dependency changes were needed.
-- Retention cleanup is intentionally best-effort after the terminal checkpoint and lock release so cleanup failure cannot alter the completed run outcome.
-- The external workflow configurator referenced by `AUDIT.md` was not changed because its source is outside this repository and remains a separate deployment gate.
+- No functional deviation from `docs/plan.md`.
+- The user-requested immediate testing transition was delayed only long enough to remediate the authoritative testing failures; transitioning with those known blockers would have violated the plan acceptance criteria.
+- No external workflow configurator work was attempted because its source remains outside this repository and outside scope.
 
 ## Remaining Risks and Independent Checks Needed
 
-- Independent review should adversarially repeat simultaneous stale-lock recovery and manager-level cancellation at every Skill reconfiguration boundary.
-- Retention does not delete Pi-owned child session artifacts outside workflow run directories.
-- Provider allowlists require operator configuration and reload before use.
-- The external configurator schema parity remains unverified when that sidecar is deployed.
+- Independent testing should rerun its exact VF-015/VF-016/VF-017 adversarial probes, including a fresh structured workflow trace count before and after all five scripts.
+- Literal power-loss/fsync behavior, PID reuse, and non-Linux descriptor behavior remain platform-level risks identified by the plan.
+- External configurator schema parity remains a separate deployment gate when that sidecar is deployed.
 
 ## Blockers
 

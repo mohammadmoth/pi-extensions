@@ -212,22 +212,38 @@ export function appendEvent(runId: string, event: Record<string, unknown>, root 
   } finally { fs.closeSync(dirFd); }
   return path.join(runDirectory(runId, root), "events.jsonl");
 }
+const WORKFLOW_STATUSES = new Set(["pending", "running", "succeeded", "failed", "aborted", "interrupted"]);
+const ATTEMPT_CURSORS = new Set(["started", "prompt-accepted", "raw-complete", "validation-failed", "validated"]);
+function assertArtifactEnvelope(value: unknown, phaseId: string, attempt: number, kind: "result" | "output"): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Malformed workflow ${kind} artifact`);
+  const artifact = value as Record<string, unknown>;
+  if (artifact.version !== 1 || artifact.phaseId !== phaseId || artifact.attempt !== attempt)
+    throw new Error(`Malformed workflow ${kind} artifact identity`);
+  if (kind === "result" && (!Array.isArray(artifact.structuredMessages) || typeof artifact.terminalText !== "string"))
+    throw new Error("Malformed workflow result artifact payload");
+  if (kind === "output" && (typeof artifact.output !== "string" || (artifact.structured !== undefined && (!artifact.structured || typeof artifact.structured !== "object" || Array.isArray(artifact.structured)))))
+    throw new Error("Malformed workflow output artifact payload");
+}
 export function readCheckpoint(runId: string, root = workflowRunsRoot()): WorkflowCheckpoint {
   const fd = openRunDirectory(runId, root, false);
   let parsed: WorkflowCheckpoint;
   try { parsed = JSON.parse(readFileInDirectory(fd, "checkpoint.json", MAX_CHECKPOINT_BYTES).toString("utf8")) as WorkflowCheckpoint; }
   finally { fs.closeSync(fd); }
-  if (parsed.version !== CHECKPOINT_VERSION || parsed.runId !== runId || !parsed.state || parsed.state.runId !== runId) throw new Error("Unsupported or malformed workflow checkpoint");
-  for (const phase of parsed.state.phases) for (const attempt of phase.attempts ?? []) {
+  if (parsed.version !== CHECKPOINT_VERSION || parsed.runId !== runId || !parsed.state || parsed.state.runId !== runId || !Array.isArray(parsed.state.phases) || !WORKFLOW_STATUSES.has(parsed.status) || !WORKFLOW_STATUSES.has(parsed.state.status)) throw new Error("Unsupported or malformed workflow checkpoint");
+  for (const phase of parsed.state.phases) {
+    if (!phase || !WORKFLOW_STATUSES.has(phase.status)) throw new Error("Malformed workflow checkpoint phase status");
+    for (const attempt of phase.attempts ?? []) {
+      if (!attempt || !WORKFLOW_STATUSES.has(attempt.status) || (attempt.cursor !== undefined && !ATTEMPT_CURSORS.has(attempt.cursor))) throw new Error("Malformed workflow checkpoint attempt state");
     if (attempt.resultArtifact) {
       const expected = `phases/${phase.id}/attempt-${attempt.attempt}/result.json`;
       if (attempt.resultArtifact.relativePath !== expected) throw new Error("Malformed workflow result reference");
-      readRunArtifact(runId, attempt.resultArtifact, root, 256 * 1024);
+      assertArtifactEnvelope(readRunArtifact(runId, attempt.resultArtifact, root, 256 * 1024), phase.id, attempt.attempt, "result");
     }
-    if (attempt.outputArtifact) {
-      const expected = `phases/${phase.id}/attempt-${attempt.attempt}/output.json`;
-      if (attempt.outputArtifact.relativePath !== expected) throw new Error("Malformed workflow output reference");
-      readRunArtifact(runId, attempt.outputArtifact, root, 256 * 1024);
+      if (attempt.outputArtifact) {
+        const expected = `phases/${phase.id}/attempt-${attempt.attempt}/output.json`;
+        if (attempt.outputArtifact.relativePath !== expected) throw new Error("Malformed workflow output reference");
+        assertArtifactEnvelope(readRunArtifact(runId, attempt.outputArtifact, root, 256 * 1024), phase.id, attempt.attempt, "output");
+      }
     }
   }
   return parsed;
@@ -236,7 +252,7 @@ export function readCheckpoint(runId: string, root = workflowRunsRoot()): Workfl
 export function validateCheckpointForWorkflow(checkpoint: WorkflowCheckpoint, workflow: WorkflowDefinition): void {
   if (checkpoint.workflowId !== workflow.id || checkpoint.definitionPath !== workflow.path || checkpoint.definitionHash !== definitionHash(workflow))
     throw new Error("Workflow definition changed; refusing resume");
-  if (checkpoint.status !== checkpoint.state.status || !Number.isSafeInteger(checkpoint.transitionCount) || checkpoint.transitionCount < 0)
+  if (!WORKFLOW_STATUSES.has(checkpoint.status) || !WORKFLOW_STATUSES.has(checkpoint.state.status) || checkpoint.status !== checkpoint.state.status || !Number.isSafeInteger(checkpoint.transitionCount) || checkpoint.transitionCount < 0)
     throw new Error("Malformed workflow checkpoint state");
   const expectedIds = workflow.phases.map((phase) => phase.id);
   if (new Set(expectedIds).size !== expectedIds.length) throw new Error("Workflow definition contains duplicate phase ids");
@@ -247,9 +263,11 @@ export function validateCheckpointForWorkflow(checkpoint: WorkflowCheckpoint, wo
     throw new Error("Workflow checkpoint current phase is unknown");
   let attemptCount = 0;
   for (const phase of persisted) {
+    if (!WORKFLOW_STATUSES.has(phase.status)) throw new Error("Workflow checkpoint phase status is invalid");
     let previousAttempt = 0;
     for (const attempt of phase.attempts ?? []) {
       if (!Number.isSafeInteger(attempt.attempt) || attempt.attempt <= previousAttempt) throw new Error("Workflow checkpoint attempts are not monotonic");
+      if (!WORKFLOW_STATUSES.has(attempt.status) || (attempt.cursor !== undefined && !ATTEMPT_CURSORS.has(attempt.cursor))) throw new Error("Workflow checkpoint attempt status or cursor is invalid");
       previousAttempt = attempt.attempt;
       attemptCount++;
       const hasResult = attempt.resultArtifact !== undefined;
@@ -349,9 +367,18 @@ export function pruneTerminalRuns(retain: number, root = workflowRunsRoot(), pre
         try {
           runFd = openRunDirectory(runId, root, false);
           let owned = false;
-          for (const lockName of ["lock", "lock.acquire"]) {
-            try { const lockFd = openRelativeDirectoryFromFd(runFd, [lockName], false); fs.closeSync(lockFd); owned = true; break; }
-            catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") { owned = true; break; } }
+          try { const lockFd = openRelativeDirectoryFromFd(runFd, ["lock"], false); fs.closeSync(lockFd); owned = true; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") owned = true; }
+          if (!owned) {
+            try {
+              const guardFd = openRelativeDirectoryFromFd(runFd, ["lock.acquire"], false);
+              try {
+                const entries = fs.readdirSync(fdPath(guardFd));
+                // The acquisition directory persists after a clean release; only live or
+                // malformed leases retain evidence and exclude a run from cleanup.
+                owned = entries.some((entry) => entry === "owner.json" || entry === "recovery.json") || entries.some((entry) => !/^owner\.stale-[a-f0-9-]+\.json$/i.test(entry));
+              } finally { fs.closeSync(guardFd); }
+            } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") owned = true; }
           }
           if (owned) continue;
         } finally { if (runFd !== undefined) fs.closeSync(runFd); }
@@ -381,17 +408,118 @@ function parseLockOwner(value: unknown): LockOwner {
     throw new Error("Malformed workflow lock owner");
   return owner as unknown as LockOwner;
 }
+function ownerIsProvablyDeadAndStale(owner: LockOwner, staleMs: number): boolean {
+  if (owner.hostname !== os.hostname() || Date.now() - owner.createdAt < Math.max(5000, staleMs)) return false;
+  try { process.kill(owner.pid, 0); return false; }
+  catch (failure) { return (failure as NodeJS.ErrnoException).code === "ESRCH"; }
+}
+function openAcquisitionDirectory(runFd: number): number {
+  try { return openRelativeDirectoryFromFd(runFd, ["lock.acquire"], false); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    try { return openRelativeDirectoryFromFd(runFd, ["lock.acquire"], true); }
+    catch (creationError) {
+      // A competing creator may have won between the failed open and mkdir.
+      if ((creationError as NodeJS.ErrnoException).code !== "EEXIST") throw creationError;
+      return openRelativeDirectoryFromFd(runFd, ["lock.acquire"], false);
+    }
+  }
+}
+function writeExclusiveLease(directoryFd: number, name: string, owner: LockOwner): boolean {
+  assertSafeName(name);
+  let fd: number;
+  try { fd = fs.openSync(fdPath(directoryFd, name), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
+  try { fs.writeFileSync(fd, jsonBytes(owner)); fs.fsyncSync(fd); fs.fsyncSync(directoryFd); }
+  finally { fs.closeSync(fd); }
+  return true;
+}
+function readLease(directoryFd: number, name: string): { owner?: LockOwner; identity: { dev: number; ino: number }; empty: boolean; mtimeMs: number } {
+  assertSafeName(name);
+  const fd = fs.openSync(fdPath(directoryFd, name), FILE_READ_FLAGS);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 64 * 1024) throw new Error("Unsafe workflow lock lease");
+    if (stat.size === 0) return { identity: { dev: stat.dev, ino: stat.ino }, empty: true, mtimeMs: stat.mtimeMs };
+    return { owner: parseLockOwner(JSON.parse(fs.readFileSync(fd).toString("utf8"))), identity: { dev: stat.dev, ino: stat.ino }, empty: false, mtimeMs: stat.mtimeMs };
+  } finally { fs.closeSync(fd); }
+}
+function staleLease(lease: ReturnType<typeof readLease>, staleMs: number): boolean {
+  return lease.empty ? Date.now() - lease.mtimeMs >= Math.max(5000, staleMs) : ownerIsProvablyDeadAndStale(lease.owner!, staleMs);
+}
+function releaseLease(directoryFd: number, name: string, token: string): void {
+  const lease = readLease(directoryFd, name);
+  if (!lease.owner || lease.owner.token !== token) throw new Error("Workflow lock acquisition guard ownership changed");
+  fs.unlinkSync(fdPath(directoryFd, name));
+  fs.fsyncSync(directoryFd);
+}
+function acquireRecoveryLease(guardFd: number, runId: string, staleMs: number, token: string): void {
+  const owner: LockOwner = { token, pid: process.pid, hostname: os.hostname(), createdAt: Date.now() };
+  if (writeExclusiveLease(guardFd, "recovery.json", owner)) return;
+  let existing: ReturnType<typeof readLease>;
+  try { existing = readLease(guardFd, "recovery.json"); }
+  catch { throw new Error(`Workflow run ${runId} has an unreadable lock recovery guard`); }
+  if (!staleLease(existing, staleMs)) throw new Error(`Workflow run ${runId} lock recovery is already in progress`);
+  const staleName = `owner.stale-${randomUUID()}.json`;
+  fs.renameSync(fdPath(guardFd, "recovery.json"), fdPath(guardFd, staleName));
+  const archived = readLease(guardFd, staleName);
+  if (archived.identity.dev !== existing.identity.dev || archived.identity.ino !== existing.identity.ino)
+    throw new Error(`Workflow run ${runId} lock recovery guard changed during recovery`);
+  if (!writeExclusiveLease(guardFd, "recovery.json", owner)) throw new Error(`Workflow run ${runId} lock recovery lost exclusivity`);
+}
+function acquireAcquisitionGuard(runFd: number, runId: string, staleMs: number, token: string): void {
+  const owner: LockOwner = { token, pid: process.pid, hostname: os.hostname(), createdAt: Date.now() };
+  const guardFd = openAcquisitionDirectory(runFd);
+  try {
+    if (writeExclusiveLease(guardFd, "owner.json", owner)) return;
+    let existing: ReturnType<typeof readLease>;
+    try { existing = readLease(guardFd, "owner.json"); }
+    catch { throw new Error(`Workflow run ${runId} has an unreadable lock acquisition guard`); }
+    if (!staleLease(existing, staleMs)) throw new Error(`Workflow run ${runId} lock acquisition is already in progress`);
+    acquireRecoveryLease(guardFd, runId, staleMs, token);
+    try {
+      // Re-inspect while exclusively holding recovery.json, then verify the exact
+      // inode moved into evidence before permitting a replacement owner lease.
+      const current = readLease(guardFd, "owner.json");
+      if (!staleLease(current, staleMs)) throw new Error(`Workflow run ${runId} lock acquisition is already in progress`);
+      const staleName = `owner.stale-${randomUUID()}.json`;
+      fs.renameSync(fdPath(guardFd, "owner.json"), fdPath(guardFd, staleName));
+      const archived = readLease(guardFd, staleName);
+      if (archived.identity.dev !== current.identity.dev || archived.identity.ino !== current.identity.ino)
+        throw new Error(`Workflow run ${runId} lock acquisition guard changed during recovery`);
+      if (!writeExclusiveLease(guardFd, "owner.json", owner)) throw new Error(`Workflow run ${runId} lock acquisition lost exclusivity`);
+    } finally {
+      // Recovery ownership is diagnostic only; never remove another claimant's lease.
+      try { releaseLease(guardFd, "recovery.json", token); } catch { /* caller may still own owner.json */ }
+    }
+  } finally { fs.closeSync(guardFd); }
+}
+function releaseAcquisitionGuard(runFd: number, token: string): void {
+  const guardFd = openAcquisitionDirectory(runFd);
+  try {
+    let released = false;
+    for (const name of ["owner.json", "recovery.json"]) {
+      try { releaseLease(guardFd, name, token); released = true; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" && released) throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !released) {
+          // A changed lease must remain fail-closed; the durable lock token is
+          // still returned by acquireRunLock once it has been written.
+          throw error;
+        }
+      }
+    }
+  } finally { fs.closeSync(guardFd); }
+}
 export function acquireRunLock(runId: string, root = workflowRunsRoot(), staleMs = 30_000): RunLock {
   const resolvedRoot = path.resolve(root);
   const runFd = openRunDirectory(runId, resolvedRoot);
   const token = randomUUID();
-  let acquisitionGuard = false;
+  let acquisitionGuardOwned = false;
+  let durableLockCreated = false;
   try {
-    try { fs.mkdirSync(fdPath(runFd, "lock.acquire"), { mode: 0o700 }); acquisitionGuard = true; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`Workflow run ${runId} lock acquisition is already in progress`);
-      throw error;
-    }
+    acquireAcquisitionGuard(runFd, runId, staleMs, token);
+    acquisitionGuardOwned = true;
     try { fs.mkdirSync(fdPath(runFd, "lock"), { mode: 0o700 }); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -404,9 +532,7 @@ export function acquireRunLock(runId: string, root = workflowRunsRoot(), staleMs
         identity = { dev: stat.dev, ino: stat.ino };
       } catch { throw new Error(`Workflow run ${runId} has an unreadable ownership lock`); }
       finally { fs.closeSync(lockFd); }
-      const sameHost = owner.hostname === os.hostname();
-      let alive = true; try { process.kill(owner.pid, 0); } catch (failure) { alive = (failure as NodeJS.ErrnoException).code === "EPERM"; }
-      if (!sameHost || alive || Date.now() - owner.createdAt < Math.max(5000, staleMs)) throw new Error(`Workflow run ${runId} is already owned`);
+      if (!ownerIsProvablyDeadAndStale(owner, staleMs)) throw new Error(`Workflow run ${runId} is already owned`);
       const staleName = `lock.stale-${Date.now()}-${randomUUID()}`;
       fs.renameSync(fdPath(runFd, "lock"), fdPath(runFd, staleName));
       const claimedFd = openRelativeDirectoryFromFd(runFd, [staleName], false);
@@ -421,10 +547,17 @@ export function acquireRunLock(runId: string, root = workflowRunsRoot(), staleMs
       catch (error) { throw new Error(`Workflow run ${runId} stale-lock recovery lost exclusivity: ${error instanceof Error ? error.message : String(error)}`); }
     }
     const lockFd = openRelativeDirectoryFromFd(runFd, ["lock"], false);
-    try { atomicJsonInDirectory(lockFd, "owner.json", { token, pid: process.pid, hostname: os.hostname(), createdAt: Date.now() }); }
+    try { atomicJsonInDirectory(lockFd, "owner.json", { token, pid: process.pid, hostname: os.hostname(), createdAt: Date.now() }); durableLockCreated = true; }
     finally { fs.closeSync(lockFd); }
   } finally {
-    if (acquisitionGuard) try { fs.rmdirSync(fdPath(runFd, "lock.acquire")); } catch { /* a leftover guard fails future acquisition closed */ }
+    if (acquisitionGuardOwned) {
+      try { releaseAcquisitionGuard(runFd, token); }
+      catch (error) {
+        // Once the durable owner exists, losing diagnostic-lease cleanup must not
+        // hide its token from the caller. releaseRunLock can retry this cleanup.
+        if (!durableLockCreated) throw error;
+      }
+    }
     fs.closeSync(runFd);
   }
   return { runId, token, directory: path.join(runDirectory(runId, resolvedRoot), "lock"), root: resolvedRoot };
@@ -432,6 +565,10 @@ export function acquireRunLock(runId: string, root = workflowRunsRoot(), staleMs
 export function releaseRunLock(lock: RunLock): void {
   const runFd = openRunDirectory(lock.runId, lock.root, false);
   try {
+    // A prior successful acquisition may have retained its matching guard lease
+    // after a cleanup fault; retrying is safe and never releases another owner.
+    try { releaseAcquisitionGuard(runFd, lock.token); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") { /* durable ownership remains authoritative */ } }
     const lockFd = openRelativeDirectoryFromFd(runFd, ["lock"], false);
     let owner: LockOwner;
     try {
