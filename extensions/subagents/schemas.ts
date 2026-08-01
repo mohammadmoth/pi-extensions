@@ -7,6 +7,17 @@ import {
 import type { ForkTurns } from "./types.ts";
 
 const strict = { additionalProperties: false } as const;
+const thinking = StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, {
+  description: "Optional native Pi thinking level. Inherits the parent when omitted.",
+});
+const model = Type.String({
+  pattern: "^[^/\\s]+/[^/\\s]+$",
+  description: "Optional exact provider/model identifier. Inherits the parent when omitted.",
+});
+const skills = Type.Array(Type.String({ minLength: 1 }), {
+  maxItems: 64,
+  description: "Optional exact trusted Skill names. Omit for automatic selection; [] loads none.",
+});
 
 export const DelegateParams = Type.Object(
   {
@@ -26,6 +37,9 @@ export const DelegateParams = Type.Object(
         default: "compact",
       }),
     ),
+    model: Type.Optional(model),
+    thinking: Type.Optional(thinking),
+    skills: Type.Optional(skills),
   },
   strict,
 );
@@ -94,6 +108,9 @@ export const SpawnAgentParams = Type.Object(
         default: "all",
       }),
     ),
+    model: Type.Optional(model),
+    thinking: Type.Optional(thinking),
+    skills: Type.Optional(skills),
   },
   strict,
 );

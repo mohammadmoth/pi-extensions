@@ -120,6 +120,18 @@ describe("record factories", () => {
       last_task_message: "last historical task",
       session_file: "/tmp/history.jsonl",
       session_dir: "/tmp/history",
+      requested_model: "openai/test",
+      requested_thinking: "high",
+      intended_model: "openai/test",
+      intended_thinking: "high",
+      effective_model: "openai/test",
+      effective_thinking: "high",
+      requested_skills: ["typescript"],
+      skill_selection: { version: 1, mode: "explicit", selected: [{ name: "typescript", description: "TypeScript", filePath: "/tmp/SKILL.md" }], reasons: ["explicit"], rejected: [], catalogFingerprint: "a".repeat(64) },
+      effective_skills: [{ name: "typescript", description: "TypeScript", filePath: "/tmp/SKILL.md" }],
+      trace_id: "trace-1",
+      node_id: "agent:history",
+      parent_node_id: "phase:test:attempt:1",
     };
     const historical = createHistoricalSubagentRecord({
       snapshot,
@@ -140,6 +152,12 @@ describe("record factories", () => {
     expect(historical.activeSlotHeld).toBe(false);
     expect(historical.persistentSlotHeld).toBe(false);
     expect(historical.shutdownPromise).toBeUndefined();
+    expect(historical.requestedModel).toBe("openai/test");
+    expect(historical.requestedThinking).toBe("high");
+    expect(historical.skillSelection?.selected.map((skill) => skill.name)).toEqual(["typescript"]);
+    expect(historical.effectiveSkills?.map((skill) => skill.name)).toEqual(["typescript"]);
+    expect(historical.traceId).toBe("trace-1");
+    expect(historical.parentNodeId).toBe("phase:test:attempt:1");
   });
 });
 

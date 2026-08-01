@@ -556,6 +556,10 @@ export class RpcProcess {
     return this.getData((await this.send({ type: "get_state" }, timeoutMs)).response);
   }
 
+  async getCommands(timeoutMs?: number): Promise<any[]> {
+    return this.getData((await this.send({ type: "get_commands" }, timeoutMs)).response).commands ?? [];
+  }
+
   async getMessages(): Promise<AgentMessage[]> {
     return (
       this.getData((await this.send({ type: "get_messages" })).response).messages ?? []

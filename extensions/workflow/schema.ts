@@ -66,6 +66,13 @@ export interface PhaseOutputRecord {
 	structured?: WorkflowPhaseResult;
 }
 
+export interface WorkflowDefaults {
+	model?: string;
+	tools?: string[];
+	thinking?: ThinkingLevel;
+	skills?: string[];
+}
+
 export interface WorkflowPhase {
 	id: string;
 	system?: string;
@@ -73,6 +80,7 @@ export interface WorkflowPhase {
 	model?: string;
 	tools?: string[];
 	thinking?: ThinkingLevel;
+	skills?: string[];
 	output?: WorkflowPhaseOutputConfig;
 	next?: WorkflowNextRule[];
 }
@@ -80,6 +88,7 @@ export interface WorkflowPhase {
 export interface WorkflowDefinition {
 	id: string;
 	description: string;
+	defaults?: WorkflowDefaults;
 	phases: WorkflowPhase[];
 	path: string;
 	source: WorkflowSource;
@@ -102,6 +111,77 @@ export interface LogEntry {
 	timestamp: number;
 }
 
+export interface PhaseArtifactReference {
+	relativePath: string;
+	sha256: string;
+	bytes: number;
+}
+
+export interface PersistedPhaseSkill {
+	name: string;
+	filePath: string;
+}
+
+export interface PhaseSkillSelectionRecord {
+	version: 1;
+	mode: "automatic" | "explicit";
+	selected: PersistedPhaseSkill[];
+	reasons: string[];
+	rejected: string[];
+	catalogFingerprint: string;
+	verifiedAt?: number;
+	reusedFromAttempt?: number;
+	changedFromAttempt?: number;
+}
+
+export interface PhaseConfigurationRecord {
+	model?: string;
+	thinking?: ThinkingLevel;
+	skills?: PersistedPhaseSkill[];
+	tools?: string[];
+}
+
+export interface PhaseRequestedConfiguration {
+	model?: string;
+	thinking?: ThinkingLevel;
+	skills?: string[];
+	tools?: string[];
+}
+
+export interface PhaseTraceRecord {
+	version: 1;
+	traceId: string;
+	nodeId: string;
+	parentNodeId?: string;
+	nodeType: "workflow-phase";
+	traceRoot: string;
+	workflowRunId: string;
+	workflowPhaseId: string;
+	attempt: number;
+	skillScope: { path: string; sha256: string };
+}
+
+export interface PhaseAttempt {
+	attempt: number;
+	status: PhaseStatus;
+	startedAt: number;
+	endedAt?: number;
+	sessionFile?: string;
+	output?: string;
+	structuredOutput?: WorkflowPhaseResult;
+	error?: string;
+	supersededAt?: number;
+	supersededBy?: number;
+	cursor?: "started" | "prompt-accepted" | "raw-complete" | "validation-failed" | "validated";
+	resultArtifact?: PhaseArtifactReference;
+	outputArtifact?: PhaseArtifactReference;
+	requestedConfiguration?: PhaseRequestedConfiguration;
+	intendedConfiguration?: PhaseConfigurationRecord;
+	effectiveConfiguration?: PhaseConfigurationRecord;
+	skillSelection?: PhaseSkillSelectionRecord;
+	trace?: PhaseTraceRecord;
+}
+
 export interface PhaseRunState {
 	id: string;
 	status: PhaseStatus;
@@ -110,6 +190,8 @@ export interface PhaseRunState {
 	structuredOutput?: WorkflowPhaseResult;
 	error?: string;
 	sessionFile?: string;
+	currentAttempt?: number;
+	attempts?: PhaseAttempt[];
 }
 
 export interface WorkflowRunState {
@@ -125,6 +207,7 @@ export interface WorkflowRunState {
 	error?: string;
 	startedAt: number;
 	endedAt?: number;
+	parentSessionFile?: string;
 	composer: string;
 	scrollOffset: number;
 	focused: boolean;
@@ -170,6 +253,39 @@ function strictDescription(value: unknown, context: string): string | undefined 
 function parseOutputKind(raw: unknown, context: string): WorkflowPhaseOutputKind {
 	if (raw !== "text" && raw !== "structured") throw new Error(`${context}: output type must be "text" or "structured"`);
 	return raw;
+}
+
+function parseOptionalNameArray(raw: unknown, context: string, allowEmpty = true): string[] {
+	if (!Array.isArray(raw) || (!allowEmpty && raw.length === 0) || raw.length > 64 || !raw.every((item) => typeof item === "string" && item.trim())) {
+		throw new Error(`${context} must be ${allowEmpty ? "an" : "a non-empty"} array of non-empty strings (maximum 64)`);
+	}
+	return Array.from(new Set(raw.map((item) => String(item).trim())));
+}
+
+function parseModel(raw: unknown, context: string): string | undefined {
+	if (raw === undefined) return undefined;
+	if (typeof raw !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(raw)) throw new Error(`${context} must be an exact provider/model identifier`);
+	return raw;
+}
+
+function parseThinking(raw: unknown, context: string): ThinkingLevel | undefined {
+	if (raw === undefined) return undefined;
+	const value = raw === false ? "off" : raw;
+	if (typeof value !== "string" || !VALID_THINKING.has(value as ThinkingLevel)) throw new Error(`${context} must be one of ${Array.from(VALID_THINKING).join(", ")}`);
+	return value as ThinkingLevel;
+}
+
+function parseDefaults(raw: unknown): WorkflowDefaults | undefined {
+	if (raw === undefined) return undefined;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("defaults must be a mapping/object");
+	const obj = raw as Record<string, unknown>;
+	for (const key of Object.keys(obj)) if (!["model", "thinking", "tools", "skills"].includes(key)) throw new Error(`defaults unknown field: ${key}`);
+	return {
+		model: parseModel(obj.model, "defaults.model"),
+		thinking: parseThinking(obj.thinking, "defaults.thinking"),
+		tools: obj.tools === undefined ? undefined : parseOptionalNameArray(obj.tools, "defaults.tools"),
+		skills: obj.skills === undefined ? undefined : parseOptionalNameArray(obj.skills, "defaults.skills"),
+	};
 }
 
 function parseStringArray(raw: unknown, context: string): string[] {
@@ -451,7 +567,8 @@ export function validateWorkflow(raw: unknown, filePath: string, source: Workflo
 	if (!PHASE_ID_RE.test(id)) throw new Error(`Workflow filename must be lowercase letters/numbers/hyphens: ${path.basename(filePath)}`);
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Workflow YAML must be a mapping/object");
 	const obj = raw as Record<string, unknown>;
-	for (const key of Object.keys(obj)) if (key !== "description" && key !== "phases" && key !== "maxTransitions") throw new Error(`Unknown top-level field: ${key}`);
+	for (const key of Object.keys(obj)) if (key !== "description" && key !== "phases" && key !== "maxTransitions" && key !== "defaults") throw new Error(`Unknown top-level field: ${key}`);
+	const defaults = parseDefaults(obj.defaults);
 	if (obj.description !== undefined && typeof obj.description !== "string") throw new Error("description must be a string when provided");
 	let maxTransitions = DEFAULT_MAX_TRANSITIONS;
 	if (obj.maxTransitions !== undefined) {
@@ -465,39 +582,36 @@ export function validateWorkflow(raw: unknown, filePath: string, source: Workflo
 	const phases = obj.phases.map((phaseRaw, index): WorkflowPhase => {
 		if (!phaseRaw || typeof phaseRaw !== "object" || Array.isArray(phaseRaw)) throw new Error(`phase ${index + 1} must be a mapping/object`);
 		const phaseObj = phaseRaw as Record<string, unknown>;
-		for (const key of Object.keys(phaseObj)) if (!["id", "system", "prompt", "model", "tools", "thinking", "output", "next"].includes(key)) throw new Error(`phase ${index + 1}: unknown field: ${key}`);
+		for (const key of Object.keys(phaseObj)) if (!["id", "system", "prompt", "model", "tools", "thinking", "skills", "output", "next"].includes(key)) throw new Error(`phase ${index + 1}: unknown field: ${key}`);
 		if (typeof phaseObj.id !== "string" || !PHASE_ID_RE.test(phaseObj.id)) throw new Error(`phase ${index + 1}: id must be lowercase letters/numbers/hyphens with no leading/trailing hyphen`);
 		if (phaseObj.id === "report") throw new Error(`phase ${index + 1}: id "report" is reserved for the workflow report`);
 		if (seen.has(phaseObj.id)) throw new Error(`duplicate phase id: ${phaseObj.id}`);
 		seen.add(phaseObj.id);
 		if (typeof phaseObj.prompt !== "string" || !phaseObj.prompt.trim()) throw new Error(`phase ${phaseObj.id}: prompt is required and must be a non-empty string`);
 		if (phaseObj.system !== undefined && typeof phaseObj.system !== "string") throw new Error(`phase ${phaseObj.id}: system must be a string`);
-		if (phaseObj.model !== undefined && (typeof phaseObj.model !== "string" || !/^.+\/.+$/.test(phaseObj.model))) throw new Error(`phase ${phaseObj.id}: model must be provider/model`);
+		const model = parseModel(phaseObj.model, `phase ${phaseObj.id}: model`);
 		let tools: string[] | undefined;
 		if (phaseObj.tools !== undefined) {
 			if (!Array.isArray(phaseObj.tools) || !phaseObj.tools.every((tool) => typeof tool === "string" && tool.trim())) throw new Error(`phase ${phaseObj.id}: tools must be an array of strings`);
 			tools = phaseObj.tools.map((tool) => String(tool).trim());
 		}
-		let thinking: ThinkingLevel | undefined;
-		if (phaseObj.thinking !== undefined) {
-			const value = phaseObj.thinking === false ? "off" : phaseObj.thinking;
-			if (typeof value !== "string" || !VALID_THINKING.has(value as ThinkingLevel)) throw new Error(`phase ${phaseObj.id}: thinking must be one of ${Array.from(VALID_THINKING).join(", ")}`);
-			thinking = value as ThinkingLevel;
-		}
+		const thinking = parseThinking(phaseObj.thinking, `phase ${phaseObj.id}: thinking`);
+		const skills = phaseObj.skills === undefined ? undefined : parseOptionalNameArray(phaseObj.skills, `phase ${phaseObj.id}: skills`);
 		return {
 			id: phaseObj.id,
 			prompt: phaseObj.prompt,
 			system: phaseObj.system as string | undefined,
-			model: phaseObj.model as string | undefined,
+			model,
 			tools,
 			thinking,
+			skills,
 			output: parseOutputConfig(phaseObj.output, `phase ${phaseObj.id}`),
 			next: parseNextRules(phaseObj.next, `phase ${phaseObj.id}`),
 		};
 	});
 	const phaseIds = new Set(phases.map((phase) => phase.id));
 	for (const phase of phases) validatePhaseNextRules(phase, phaseIds);
-	const workflow: WorkflowDefinition = { id, description: (obj.description as string | undefined) ?? "", phases, path: filePath, source, maxTransitions };
+	const workflow: WorkflowDefinition = { id, description: (obj.description as string | undefined) ?? "", defaults, phases, path: filePath, source, maxTransitions };
 	validateWorkflowTemplates(workflow);
 	return workflow;
 }

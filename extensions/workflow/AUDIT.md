@@ -1,5 +1,7 @@
 # Workflow Audit and Delivery Record
 
+> Current repository note: the schema now supports defaults and optional Skills, but the external `/home/h4ni0/.pi/workflow-ui` configurator source is not present in this checkout. Configurator parity/regeneration is therefore unverified and remains a separate release gate; historical claims below are not evidence of parity for the new schema.
+
 ## Status vocabulary
 
 - **Observed** — established by source/document review or a recorded verification run.
@@ -63,7 +65,7 @@ The strongest retained design properties are strict validation, deterministic bo
 - No enforceable read-only phase isolation. `bash` and delegation remain mutation-capable even when prompts say “read only.” Use a real read-only worktree/container for a security boundary.
 - Phase tool/model overrides have no explicit capability/provider approval flow. Project trust and tool names are not a sandbox.
 - Safe-regex/resource hardening and stronger directory-FD TOCTOU handling remain desirable.
-- Persisted parents still create one child session per phase visit; no configurable retention policy exists.
+- Persisted parents still create one child session per phase visit. Workflow run directories now have bounded terminal-run retention, but Pi-owned child session artifacts remain outside that cleanup authority.
 - Panel Markdown/layout wrapping is not cached. Streaming is coalesced, but large retained views can still cost CPU.
 - The steering composer is not yet a fully focused, IME- and configurable-keybinding-aware Pi input component.
 - `extensions/workflow/package.json` supports directory deployment but not `npm pack --dry-run` because package metadata/version is intentionally incomplete.

@@ -1,9 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { RpcPhaseTransport } from "../rpc-client.ts";
-import { WorkflowRunner, extractTerminalStructuredResult, snapshotRunState, type PersistedRunSnapshot } from "../runner.ts";
+import { WorkflowRunner, extractTerminalStructuredResult, snapshotRunState, type PersistedRunSnapshot, type WorkflowRunnerDependencies } from "../runner.ts";
 import { PANEL_ENTRY_TYPE, RUN_STATE_ENTRY, SNAPSHOT_VERSION, validateWorkflow, type WorkflowRunState } from "../schema.ts";
+
+const durableRoot = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-runner-tests-"));
+afterAll(() => fs.rmSync(durableRoot, { recursive: true, force: true }));
 
 type ClientOptions = {
 	messages?: any[];
@@ -29,8 +33,9 @@ class FakeClient implements RpcPhaseTransport {
 		if (command.type === "get_state") {
 			this.options.onGetState?.();
 			if (this.options.getStateError) throw this.options.getStateError;
-			return { success: true, data: { sessionFile: "/tmp/child.jsonl" } };
+			return { success: true, data: { sessionFile: "/tmp/child.jsonl", thinkingLevel: "off" } };
 		}
+		if (command.type === "get_commands") return { success: true, data: { commands: [] } };
 		return { success: true };
 	}
 	waitForSettled(): Promise<void> {
@@ -85,7 +90,7 @@ function harness(
 	clientFactory: () => FakeClient,
 	persisted = true,
 	branch: any[] = [],
-	dependencies: { writeSystemPrompt?: (filePath: string, content: string) => void } = {},
+	dependencies: Pick<WorkflowRunnerDependencies, "writeSystemPrompt" | "onPersistenceBoundary"> = {},
 ) {
 	const appended: Array<{ type: string; data: any }> = [];
 	const sent: any[] = [];
@@ -105,6 +110,7 @@ function harness(
 			clients.push(client);
 			return client;
 		},
+		stateRoot: durableRoot,
 		...dependencies,
 	});
 	const ctx: any = {
@@ -121,12 +127,51 @@ function harness(
 }
 
 describe("workflow state machine", () => {
+	test("persists requested, intended, and verified phase configuration", async () => {
+		const h = harness(() => new FakeClient());
+		const definition = validateWorkflow({ defaults: { thinking: "off", skills: [], tools: ["read"] }, phases: [{ id: "run", prompt: "x" }] }, "/tmp/config.yaml", "global");
+		const state = await h.runner.run({ workflow: definition, input: "x", ctx: h.ctx, displayPanel: false });
+		expect(state.status).toBe("succeeded");
+		const checkpoint = h.runner.inspectRun(state.runId);
+		const attempt = checkpoint.state.phases.find((phase) => phase.id === "run")?.attempts?.[0];
+		expect(attempt?.requestedConfiguration).toEqual({ thinking: "off", skills: [], tools: ["read"] });
+		expect(attempt?.intendedConfiguration).toMatchObject({ thinking: "off", skills: [], tools: ["read"] });
+		expect(attempt?.effectiveConfiguration).toMatchObject({ thinking: "off", skills: [], tools: ["read"] });
+		expect(attempt?.skillSelection).toMatchObject({ version: 1, mode: "explicit", selected: [], catalogFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
+		expect(attempt?.skillSelection?.verifiedAt).toBeNumber();
+		const node = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+		expect(node.status).toBe("succeeded");
+		expect(node.requestedConfiguration.thinking).toBe("off");
+		expect(node.effectiveConfiguration.skills).toEqual([]);
+		expect(node.skillSelection.verifiedAt).toBeNumber();
+		expect(node.resultArtifact).toEqual(attempt?.resultArtifact);
+		expect(node.outputArtifact).toEqual(attempt?.outputArtifact);
+		expect(node.sessionFile).toBe("/tmp/child.jsonl");
+		const rootNode = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "node.json"), "utf8"));
+		expect(rootNode).toMatchObject({
+			nodeId: `workflow:${state.runId}`,
+			nodeType: "workflow",
+			status: "succeeded",
+			parentSessionFile: "/tmp/parent.jsonl",
+		});
+		expect(rootNode.endedAt).toBeNumber();
+		expect(rootNode.children).toEqual([expect.objectContaining({
+			nodeId: "phase:run:attempt:1",
+			status: "succeeded",
+			outputArtifact: attempt?.outputArtifact,
+		})]);
+	});
+
 	test("a failed child tool is a sticky phase/workflow failure", async () => {
 		const h = harness(() => new FakeClient({ messages: textMessages("plausible report"), events: [{ type: "tool_execution_end", toolName: "bash", toolCallId: "b1", isError: true }] }));
 		const state = await h.runner.run({ workflow: workflow(), input: "x", ctx: h.ctx, displayPanel: false });
 		expect(state.status).toBe("failed");
 		expect(state.error).toMatch(/Tool bash/);
 		expect(state.phases.find((phase) => phase.id === "run")?.status).toBe("failed");
+		const node = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+		expect(node.status).toBe("failed");
+		expect(node.resultArtifact.sha256).toMatch(/^[a-f0-9]{64}$/);
+		expect(JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "node.json"), "utf8")).status).toBe("failed");
 	});
 
 	test("accepts only one correlated terminal structured result", async () => {
@@ -170,6 +215,9 @@ describe("workflow state machine", () => {
 		const state = await h.runner.run({ workflow: workflow(), input: "x", ctx: h.ctx, signal: controller.signal, displayPanel: false });
 		expect(state.status).toBe("aborted");
 		expect(state.phases.find((phase) => phase.id === "run")?.status).toBe("aborted");
+		const node = JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+		expect(node.status).toBe("aborted");
+		expect(JSON.parse(fs.readFileSync(path.join(durableRoot, state.runId, "node.json"), "utf8")).status).toBe("aborted");
 	});
 
 	test("get_state protocol and timeout failures fail the phase", async () => {
@@ -284,9 +332,82 @@ describe("workflow state machine", () => {
 		expect(systemPrompt).not.toContain("PROMOTED_USER_TEXT");
 	});
 
+	test("resume from a named phase preserves immutable attempts and supersedes prior history", async () => {
+		const definition = validateWorkflow({ maxTransitions: 10, phases: [
+			{ id: "one", prompt: "one" },
+			{ id: "two", prompt: "two" },
+		] }, "/tmp/resume-from.yaml", "global");
+		let created = 0;
+		const first = harness(() => created++ === 0 ? new FakeClient() : new FakeClient({
+			messages: [{ role: "assistant", content: [{ type: "toolCall", id: "bad", name: "write", arguments: {} }], stopReason: "toolUse" }, { role: "toolResult", toolCallId: "bad", toolName: "write", isError: true, content: [{ type: "text", text: "failed" }] }],
+		}));
+		const failed = await first.runner.run({ workflow: definition, input: "x", ctx: first.ctx, displayPanel: false });
+		expect(failed.status).toBe("failed");
+		await new Promise((resolve) => setImmediate(resolve));
+		const resumedHarness = harness(() => new FakeClient());
+		expect(() => resumedHarness.runner.resume({ runId: failed.runId, workflow: definition, ctx: resumedHarness.ctx, displayPanel: false })).toThrow(/--retry/);
+		const resumed = await resumedHarness.runner.resume({ runId: failed.runId, workflow: definition, ctx: resumedHarness.ctx, retry: true, ackSideEffects: true, fromPhase: "one", displayPanel: false });
+		expect(resumed.status).toBe("succeeded");
+		const phaseOne = resumed.phases.find((phase) => phase.id === "one")!;
+		expect(phaseOne.attempts).toHaveLength(2);
+		expect(phaseOne.attempts?.[0]?.supersededBy).toBe(2);
+		expect(phaseOne.attempts?.[1]?.status).toBe("succeeded");
+		expect(phaseOne.attempts?.[1]?.skillSelection?.reusedFromAttempt).toBe(1);
+		expect(fs.existsSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-1", "output.json"))).toBe(true);
+		expect(fs.existsSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-2", "output.json"))).toBe(true);
+		const supersededNode = JSON.parse(fs.readFileSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-1", "node.json"), "utf8"));
+		expect(supersededNode).toMatchObject({ status: "superseded", supersededBy: 2 });
+		const retryNode = JSON.parse(fs.readFileSync(path.join(durableRoot, failed.runId, "phases", "one", "attempt-2", "node.json"), "utf8"));
+		expect(retryNode.status).toBe("succeeded");
+	});
+
+	test("records retry reselection when the trusted catalog fingerprint changes", async () => {
+		const definition = workflow();
+		const first = harness(() => new FakeClient({ events: [{ type: "tool_execution_end", toolName: "bash", isError: true }] }));
+		const failed = await first.runner.run({ workflow: definition, input: "x", ctx: first.ctx, trustedSkills: [{ name: "alpha", description: "unrelated alpha", filePath: "/missing/alpha" }], displayPanel: false });
+		expect(failed.status).toBe("failed");
+		const second = harness(() => new FakeClient());
+		const resumed = await second.runner.resume({ runId: failed.runId, workflow: definition, ctx: second.ctx, retry: true, ackSideEffects: true, trustedSkills: [{ name: "beta", description: "unrelated beta", filePath: "/missing/beta" }], displayPanel: false });
+		expect(resumed.status).toBe("succeeded");
+		const attempts = resumed.phases.find((phase) => phase.id === "run")?.attempts;
+		expect(attempts?.[1]?.skillSelection?.changedFromAttempt).toBe(1);
+		expect(attempts?.[1]?.skillSelection?.catalogFingerprint).not.toBe(attempts?.[0]?.skillSelection?.catalogFingerprint);
+	});
+
+	test("resumes durable raw and validated boundaries without another prompt", async () => {
+		for (const boundary of ["raw-complete", "validated"] as const) {
+			const definition = validateWorkflow({ phases: [{ id: "run", prompt: "x", output: "structured" }] }, `/tmp/resume-${boundary}.yaml`, "global");
+			let injected = false;
+			const first = harness(() => new FakeClient({ messages: structuredMessages(1) }), true, [], {
+				onPersistenceBoundary(current) { if (!injected && current === boundary) { injected = true; throw new Error(`crash after ${boundary}`); } },
+			});
+			const interrupted = await first.runner.run({ workflow: definition, input: "x", ctx: first.ctx, displayPanel: false });
+			expect(interrupted.status).toBe("failed");
+			const checkpoint = first.runner.inspectRun(interrupted.runId);
+			const attempt = checkpoint.state.phases.find((phase) => phase.id === "run")?.attempts?.[0];
+			expect(attempt?.cursor).toBe(boundary === "raw-complete" ? "raw-complete" : "validated");
+			expect(attempt?.resultArtifact?.sha256).toMatch(/^[a-f0-9]{64}$/);
+			if (boundary === "validated") expect(attempt?.outputArtifact?.sha256).toMatch(/^[a-f0-9]{64}$/);
+			const resumedHarness = harness(() => { throw new Error("a durable completion must not create another child"); });
+			const resumed = await resumedHarness.runner.resume({ runId: interrupted.runId, workflow: definition, ctx: resumedHarness.ctx, displayPanel: false });
+			expect(resumed.status).toBe("succeeded");
+			expect(resumedHarness.clients).toHaveLength(0);
+			expect(resumed.phases.find((phase) => phase.id === "run")?.attempts).toHaveLength(1);
+			const terminalNode = JSON.parse(fs.readFileSync(path.join(durableRoot, resumed.runId, "phases", "run", "attempt-1", "node.json"), "utf8"));
+			expect(terminalNode.status).toBe("succeeded");
+			expect(terminalNode.outputArtifact.sha256).toMatch(/^[a-f0-9]{64}$/);
+		}
+	});
+
 	test("propagates ephemeral sessions and orders normal append before phase append", async () => {
 		const h = harness(() => new FakeClient(), false);
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-append-"));
+		fs.mkdirSync(path.join(cwd, ".pi"));
+		fs.writeFileSync(path.join(cwd, ".pi", "APPEND_SYSTEM.md"), "normal append");
+		h.ctx.cwd = cwd;
+		h.ctx.isProjectTrusted = () => true;
 		const state = await h.runner.run({ workflow: workflow(), input: "x", ctx: h.ctx, displayPanel: true, recordCommandContext: true });
+		fs.rmSync(cwd, { recursive: true, force: true });
 		expect(state.status).toBe("succeeded");
 		const args = h.invocations[0].args;
 		expect(args).toContain("--no-session");
@@ -295,6 +416,9 @@ describe("workflow state machine", () => {
 		expect(args[appendIndexes[0] + 1]).toEndWith("APPEND_SYSTEM.md");
 		expect(args[appendIndexes[1] + 1]).toContain("pi-workflow-");
 		expect(h.invocations[0].env.PI_WORKFLOW_PARENT_PID).toBe(String(process.pid));
+		const executionContext = JSON.parse(String(h.invocations[0].env.PI_EXECUTION_CONTEXT));
+		expect(executionContext.nodeId).toBe(`phase:run:attempt:1`);
+		expect(fs.existsSync(executionContext.skillScope.path)).toBe(true);
 		expect(state.phases.find((phase) => phase.id === "run")?.sessionFile).toBeUndefined();
 		expect(h.appended.some((entry) => entry.type === PANEL_ENTRY_TYPE)).toBe(true);
 		expect(h.sent).toEqual([expect.objectContaining({ customType: "workflow-context", display: false })]);

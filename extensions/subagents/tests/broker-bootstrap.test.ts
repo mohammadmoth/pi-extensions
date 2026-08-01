@@ -516,7 +516,8 @@ function managerHarness(options: FakeBrokerOptions = {}) {
       get exited() { return exited; },
       onEvent: () => () => undefined,
       start: async () => order.push("rpc_start"),
-      getState: async () => ({}),
+      getState: async () => ({ thinkingLevel: "off" }),
+      getCommands: async () => [],
       setSessionName: async () => undefined,
       prompt: async () => {
         order.push("prompt");

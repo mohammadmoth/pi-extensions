@@ -14,7 +14,11 @@ import {
 } from "../runtime/fork-context.ts";
 import { CollaborationManager } from "../runtime/collaboration-manager.ts";
 import { createSubagentRuntimeState } from "../runtime/state.ts";
-import { applyRoleActiveTools } from "../runtime/tool-list.ts";
+import {
+  applyRoleActiveTools,
+  childToolsForSpawn,
+  extensionSourcesForSpawn,
+} from "../runtime/tool-list.ts";
 import { DEFAULT_SETTINGS } from "../settings.ts";
 
 const fixture = path.join(
@@ -306,6 +310,44 @@ describe("fork_turns context selection", () => {
 });
 
 describe("fail-closed inherited tool activation", () => {
+  test("workflow phase result tools stay scoped to the direct phase", () => {
+    const previous = process.env.PI_SUBAGENT_ACTIVE_TOOLS;
+    process.env.PI_SUBAGENT_ACTIVE_TOOLS = JSON.stringify([
+      "read",
+      "workflow_phase_result",
+    ]);
+    let activated: string[] | undefined;
+    const state = createSubagentRuntimeState({
+      pi: {
+        getAllTools: () => [
+          { name: "read", sourceInfo: { source: "builtin" } },
+          { name: "ask_parent", sourceInfo: { source: "extension" } },
+        ],
+        getActiveTools: () => ["read", "workflow_phase_result"],
+        setActiveTools: (tools: string[]) => { activated = tools; },
+      } as any,
+      settings: { ...DEFAULT_SETTINGS, maxDepth: 2 },
+      currentDepth: 1,
+      envMaxDepth: 2,
+      extensionPath: "/extension/index.ts",
+      currentPath: "/root/worker",
+      guardToken: {},
+    });
+    try {
+      expect(childToolsForSpawn(state)).not.toContain("workflow_phase_result");
+      expect(extensionSourcesForSpawn(state)).toMatchObject({
+        paths: [],
+        fatalOmittedTools: [],
+        childTools: expect.not.arrayContaining(["workflow_phase_result"]),
+      });
+      expect(() => applyRoleActiveTools(state)).not.toThrow();
+      expect(activated).toEqual(["read", "ask_parent"]);
+    } finally {
+      if (previous === undefined) delete process.env.PI_SUBAGENT_ACTIVE_TOOLS;
+      else process.env.PI_SUBAGENT_ACTIVE_TOOLS = previous;
+    }
+  });
+
   test("a child rejects inherited tools that its loaded providers did not register", () => {
     const previous = process.env.PI_SUBAGENT_ACTIVE_TOOLS;
     process.env.PI_SUBAGENT_ACTIVE_TOOLS = JSON.stringify([
@@ -470,6 +512,30 @@ describe("CollaborationManager fork integration", () => {
     expect(missing.state.active.size).toBe(0);
     expect((missing.manager as any).reservedNames.size).toBe(0);
     expect(missing.launches).toHaveLength(0);
+  });
+
+  test("phase-scoped result tools are omitted from the spawned child environment", async () => {
+    const harness = makeManager({
+      activeTools: ["read", "workflow_phase_result"],
+      allTools: [{ name: "read", sourceInfo: { source: "builtin" } }],
+    });
+    const spawned = await harness.manager.spawnAgent(
+      { task_name: "worker", message: "do child work", fork_turns: "none" },
+      undefined,
+      harness.ctx,
+    );
+    expect(harness.launches).toHaveLength(1);
+    const launch = harness.launches[0]!;
+    expect(JSON.parse(launch.env.PI_SUBAGENT_ACTIVE_TOOLS!)).not.toContain(
+      "workflow_phase_result",
+    );
+    expect(launch.args[launch.args.indexOf("--tools") + 1]!.split(",")).not.toContain(
+      "workflow_phase_result",
+    );
+    await waitUntil(
+      () => harness.state.active.get(spawned.agent_id)?.status === "completed",
+    );
+    await harness.manager.shutdown();
   });
 
   test("child reconstructability errors roll back the process and reservation", async () => {

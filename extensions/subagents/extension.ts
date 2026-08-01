@@ -6,6 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   COLLABORATION_GUARD,
+  NOTICE_MESSAGE_TYPE,
 } from "./constants.ts";
 import { registerSubagentMessageRenderers } from "./message-renderers.ts";
 import { buildSubagentSystemPrompt } from "./prompts.ts";
@@ -22,6 +23,8 @@ import { SelfTurnReporter } from "./runtime/self-turn-reporter.ts";
 import { enterChildMode, openAgentsModal } from "./ui/agents-panel.ts";
 import { registerSubagentTools } from "./tools/register-tools.ts";
 import { currentAgentPath, parseDepthEnv } from "./utils.ts";
+import { trustedSkillCatalog } from "./skill-selector.ts";
+import { inspectAgentManifest, parseExecutionContext } from "./runtime/execution-context.ts";
 import {
   ChildLifecycleTokenController,
   encodeLifecycleMarker,
@@ -215,6 +218,12 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", (event) => {
+    const admitted = trustedSkillCatalog(
+      (event.systemPromptOptions.skills ?? []) as any[],
+      state.projectTrusted,
+    );
+    const inheritedMaximum = state.isChild ? parseExecutionContext()?.permittedSkills : undefined;
+    state.trustedSkills = inheritedMaximum ?? admitted;
     if (!state.isChild) return;
     childLifecycle!.promotePending();
     return {
@@ -249,9 +258,19 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("agents", {
     description: "Open locally owned collaboration agents and bounded UI history",
-    handler: async (_args, ctx) => {
+    handler: async (args, ctx) => {
       state.latestCtx = ctx;
-      await openAgentsModal(state, ctx);
+      const match = args.trim().match(/^inspect\s+(.+)$/);
+      if (!match) {
+        await openAgentsModal(state, ctx);
+        return;
+      }
+      try {
+        const manifest = inspectAgentManifest(state.settings.sessionDir, match[1]!.trim());
+        pi.sendMessage({ customType: NOTICE_MESSAGE_TYPE, content: `Agent manifest\n\n\`\`\`json\n${JSON.stringify(manifest, null, 2)}\n\`\`\``, display: true }, { triggerTurn: false });
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
     },
   });
 

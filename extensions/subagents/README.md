@@ -8,7 +8,7 @@ This is Pi's single collaboration-manager entry point. Its canonical contract fo
 - Use `send_message` for an active agent, or `followup_task` to wake an idle reusable agent.
 - Use `wait_agent`, `list_agents`, and `interrupt_agent` to coordinate the live tree.
 - Use `delegate` only for a blocking disposable one-shot task.
-- Open the local agents panel with `/agents` or the configured shortcut (default `Alt+S`).
+- Open the local agents panel with `/agents` or the configured shortcut (default `Alt+S`); inspect a durable manifest with `/agents inspect <id-or-path>`.
 
 The entry point is `extensions/subagents/index.ts`; nested `runtime/`, `tools/`, `render/`, `ui/`, `summaries/`, and `bin/` directories are internal modules, not separately loaded extensions. All agents share the current filesystem, so parallel writers require disjoint paths or worktrees.
 
@@ -23,7 +23,7 @@ The entry point is `extensions/subagents/index.ts`; nested `runtime/`, `tools/`,
 
 Relative paths resolve beneath the caller; absolute `/root/...` paths resolve exactly. Opaque Pi IDs remain compatibility aliases. Cross-root references are rejected. Canonical model results are intentionally sparse: spawn returns only `task_name`; send/follow-up return empty text; wait returns `message`, `timed_out`, terminal `completed` name/status pairs, and canonical `pending` names; interrupt returns only `previous_status`; list items contain only `agent_name`, `agent_status`, and `last_task_message`. Rich Pi metadata and terminal revisions stay in tool `details`. Target/all waits do not consume asynchronous final-answer mailbox content or ANY-mode terminal notifications.
 
-The spawn schema uses Codex's hidden-metadata v2 profile: it exposes no nickname/agent-role, model, reasoning-effort, or service-tier overrides. Pi does not invent partial override semantics; child model/thinking configuration is inherited internally.
+`spawn_agent` and `delegate` optionally accept an exact `model: provider/model`, native `thinking` (`off|minimal|low|medium|high|xhigh|max`), and `skills: string[]`. Model/thinking inherit when omitted. Skills are normally omitted: Pi-admitted name/description metadata is selected deterministically, and only that native subset is loaded and verified before prompting. `skills: []` loads none; explicit names are exact trusted restrictions. Duplicate names deduplicate; missing, ambiguous, untrusted, unloadable, or effective-state-mismatched configuration fails startup. Example: `spawn_agent { task_name: "types", message: "fix TypeScript errors", model: "provider/model", thinking: "high", skills: ["typescript"] }`. These fields do not alter broker capacity, depth, tools, ownership, or workspace isolation.
 
 ## Compatibility tools
 
@@ -82,6 +82,7 @@ Full outputs and rich metadata remain under:
 ```text
 ~/.pi/agent/sessions/subagents/<root-session-id>/<agent-id>/
   agent.json
+  events.jsonl
   final-output.md
   turns/0001-final.md
   turns/0001.json
@@ -90,7 +91,7 @@ Full outputs and rich metadata remain under:
     state/completion_<event>.md.json
 ```
 
-Event IDs, delivery IDs, and rich output metadata remain in artifacts/tool `details`, not canonical structured tool projections. A truncated completion message may include its artifact path so the model can retrieve the full output. `delegate` returns at most `returnMaxBytes` UTF-8 bytes inline and writes the full output to its artifact; completion messages use `completionMessageMaxBytes`, and `ask_parent` answers are capped at 16 KiB. Live handles and local `/agents` history are session-runtime scoped; branch navigation does not recreate them, while a new/resumed/forked/reloaded runtime starts a fresh live registry. Safe lazy reload preserves an unloaded v2 agent's canonical identity/session through its owning controller chain.
+Version-3 agent manifests retain requested/effective model, thinking, Skill selection reasons/fingerprint, and trace node IDs. Automatic Skills are re-evaluated for follow-up tasks: an idle changed-domain agent is broker-unloaded and safely reloaded before activation, while a running turn keeps its current capabilities and records a deferred change. A bounded hash-pinned `PI_EXECUTION_CONTEXT` links workflow phase and nested-agent node manifests without runtime imports between extensions. Bounded private event logs contain lifecycle metadata, not raw prompts, outputs, credentials, environments, or chain-of-thought. Event IDs, delivery IDs, and rich output metadata remain in artifacts/tool `details`, not canonical structured tool projections. A truncated completion message may include its artifact path so the model can retrieve the full output. `delegate` returns at most `returnMaxBytes` UTF-8 bytes inline and writes the full output to its artifact; completion messages use `completionMessageMaxBytes`, and `ask_parent` answers are capped at 16 KiB. Live handles and local `/agents` history are session-runtime scoped; branch navigation does not recreate them, while a new/resumed/forked/reloaded runtime starts a fresh live registry. Safe lazy reload preserves an unloaded v2 agent's canonical identity/session through its owning controller chain.
 
 ## Broker socket maintenance
 

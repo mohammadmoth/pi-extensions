@@ -1272,9 +1272,10 @@ export class RootTreeRegistry {
         if (!target.registered) throw new Error("Agent is already disconnected");
         break;
       case "unload":
+      case "reconfigure":
         if (!target.resident || !target.registered || !target.reloadable || target.activeEpoch !== null)
           throw new Error("Agent is not a live reloadable idle resident");
-        if (target.mailboxPending > 0)
+        if (kind === "unload" && target.mailboxPending > 0)
           throw new Error("Agent with a pending mailbox cannot be unloaded");
         if (target.outboxPending > 0)
           throw new Error("Agent with a pending completion outbox cannot be unloaded");
@@ -1447,6 +1448,7 @@ function applyResourceTransition(
       record.status = record.reloadable ? "shutdown" : "not_found";
       break;
     case "unload":
+    case "reconfigure":
       record.resident = false;
       record.registered = false;
       record.activeEpoch = null;

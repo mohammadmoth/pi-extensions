@@ -84,6 +84,47 @@ describe("broker-owned mailbox routing", () => {
     expect(deliveries[1].items).toHaveLength(1);
   });
 
+  test("changed idle follow-up configuration unloads and reloads before activation", async () => {
+    const operations: string[] = [];
+    const deliveries: any[] = [];
+    let resident: RootTreeBroker | undefined;
+    let root!: RootTreeBroker;
+    root = await RootTreeBroker.createRoot({
+      identity: { id: "root-id", path: "/root", depth: 0, maxDepth: 3 },
+      maxResidentAgents: 8,
+      maxActiveAgents: 8,
+      dispatch: async (dispatch) => {
+        operations.push(dispatch.op);
+        if (dispatch.op === "prepare_followup") {
+          expect(dispatch.payload.task).toBe("different domain");
+          return { reconfigure: true };
+        }
+        if (dispatch.op === "unload") { await resident?.close(); return {}; }
+        if (dispatch.op === "reload") {
+          const grant = dispatch.payload.broker;
+          resident = await RootTreeBroker.connectChild({
+            identity: { id: "target-id", path: "/root/target", parentId: "root-id", parentPath: "/root", depth: 1, maxDepth: 3, connectionGeneration: grant.generation },
+            maxResidentAgents: 8, maxActiveAgents: 8,
+            socketPath: grant.socketPath, capability: grant.capability,
+            dispatch: async () => ({}),
+          });
+          brokers.push(resident);
+          return {};
+        }
+        if (dispatch.op === "deliver_mailbox") { deliveries.push(dispatch.payload); return { disposition: "accepted" }; }
+        return {};
+      },
+    });
+    brokers.push(root);
+    resident = await child(root, "target", "target-id");
+    await root.updateAgent("/root/target", { active: false }, 1);
+    await root.route("followup", "target", "different domain");
+    for (let attempt = 0; attempt < 100 && deliveries.length === 0; attempt++) await Bun.sleep(5);
+    expect(operations).toEqual(expect.arrayContaining(["prepare_followup", "unload", "reload", "deliver_mailbox"]));
+    expect(operations.indexOf("reload")).toBeLessThan(operations.indexOf("deliver_mailbox"));
+    expect(deliveries).toHaveLength(1);
+  });
+
   test("settlement before pump reclassifies follow-up and concurrent idle follow-ups activate exactly once", async () => {
     const deliveries: any[] = [];
     let preparations = 0;

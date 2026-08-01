@@ -5,6 +5,8 @@ import type {
   SubagentRecord,
   SubagentSettings,
 } from "../types.ts";
+import { appendAgentEvent } from "./event-log.ts";
+import { updateSubagentTraceNode } from "./execution-context.ts";
 import {
   bytes,
   ensureDir,
@@ -25,8 +27,10 @@ export interface TurnArtifactResult {
 
 export function writeAgentMetadata(record: SubagentRecord): void {
   if (!record.sessionDir) return;
+  try { appendAgentEvent(record, "agent-state", { processState: record.processState, turnState: record.turnState, turnOutcome: record.turnOutcome }); } catch { /* diagnostics never own lifecycle */ }
+  if (record.executionContext) try { updateSubagentTraceNode(record.executionContext, { agentId: record.id, agentName: record.agentName, status: record.status, processState: record.processState, turnState: record.turnState, sessionFile: record.sessionFile, artifactDirectory: record.sessionDir, eventLogPath: record.eventLogPath }); } catch { /* trace projection never owns lifecycle */ }
   safeWriteJson(path.join(record.sessionDir, "agent.json"), {
-    version: 2,
+    version: 3,
     agent_id: record.id,
     agent_name: record.agentName,
     task_name: record.taskName,
@@ -45,6 +49,29 @@ export function writeAgentMetadata(record: SubagentRecord): void {
     updated_at: record.updatedAt,
     session_file: record.sessionFile,
     omitted_tools: record.omittedTools,
+    requested_model: record.requestedModel,
+    requested_thinking: record.requestedThinking,
+    effective_model: record.model,
+    effective_thinking: record.thinkingLevel,
+    requested_skills: record.requestedSkills,
+    skill_selection: record.skillSelection ? {
+      version: record.skillSelection.version,
+      mode: record.skillSelection.mode,
+      selected: record.skillSelection.selected.map((skill) => skill.name),
+      reasons: record.skillSelection.reasons,
+      rejected: record.skillSelection.rejected,
+      catalog_fingerprint: record.skillSelection.catalogFingerprint,
+    } : undefined,
+    effective_skills: record.effectiveSkills?.map((skill) => skill.name),
+    trace_id: record.traceId,
+    node_id: record.nodeId,
+    parent_node_id: record.parentNodeId,
+    event_log_path: record.eventLogPath,
+    trace_root: record.executionContext?.traceRoot,
+    workflow_run_id: record.executionContext?.workflowRunId,
+    workflow_phase_id: record.executionContext?.workflowPhaseId,
+    workflow_attempt: record.executionContext?.attempt,
+    skill_scope_path: record.executionContext?.skillScope.path,
   });
 }
 
@@ -78,7 +105,7 @@ export function writeTurnArtifacts(
     safeWriteText(outputPath, fullOutput);
     safeWriteText(path.join(record.sessionDir, "final-output.md"), fullOutput);
     safeWriteJson(metadataPath, {
-      version: 2,
+      version: 3,
       event_id: eventId,
       agent_id: record.id,
       agent_name: record.agentName,

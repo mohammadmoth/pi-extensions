@@ -15,6 +15,9 @@ PI_SUBAGENT_BROKER_CAPABILITY="$(printf 'a%.0s' {1..64})" \
 PI_SUBAGENT_BROKER_GENERATION=99 \
 PI_SUBAGENT_ACTIVE_TOOLS='["read"]' \
 PI_SUBAGENT_FUTURE_SENTINEL=must-not-leak \
+PI_WORKFLOW_CHILD=1 \
+PI_WORKFLOW_FUTURE_SENTINEL=must-not-leak \
+PI_EXECUTION_CONTEXT='{"version":1,"traceId":"forged-test-trace"}' \
 SUBAGENTS_TEST_ASSERT_CLEAN_ENV=1 \
 "$here/run-tests.sh" \
   "$here/runner-environment.test.ts" \

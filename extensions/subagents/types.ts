@@ -1,4 +1,7 @@
 import type { RpcProcess } from "./rpc-process.ts";
+import type { NativeThinkingLevel } from "./model-config.ts";
+import type { SkillMetadata, SkillSelection } from "./skill-selector.ts";
+import type { ExecutionContextEnvelope } from "./runtime/execution-context.ts";
 
 export type ContextMode = "compact" | "fresh";
 export type ForkTurns = "none" | "all" | `${number}`;
@@ -73,6 +76,7 @@ export type RootTreeResourceEffectKind =
   | "connect"
   | "disconnect"
   | "unload"
+  | "reconfigure"
   | "reload"
   | "activate"
   | "deactivate";
@@ -329,6 +333,19 @@ export interface AgentSnapshot {
   last_task_message: string | null;
   session_file?: string;
   session_dir?: string;
+  requested_model?: string;
+  requested_thinking?: NativeThinkingLevel;
+  intended_model?: string;
+  intended_thinking?: NativeThinkingLevel;
+  effective_model?: string;
+  effective_thinking?: string;
+  requested_skills?: string[];
+  skill_selection?: SkillSelection;
+  effective_skills?: SkillMetadata[];
+  trace_id?: string;
+  node_id?: string;
+  parent_node_id?: string;
+  event_log_path?: string;
 }
 
 export interface SubagentRecord {
@@ -376,6 +393,20 @@ export interface SubagentRecord {
   usage?: UsageStats;
   model?: string;
   thinkingLevel?: string;
+  requestedModel?: string;
+  requestedThinking?: NativeThinkingLevel;
+  intendedModel?: string;
+  intendedThinking?: NativeThinkingLevel;
+  requestedSkills?: string[];
+  skillSelection?: SkillSelection;
+  /** Transient proposed automatic selection; never presented as effective. */
+  pendingSkillSelection?: { token: string; selection: SkillSelection; previousSkills: string[] };
+  effectiveSkills?: SkillMetadata[];
+  traceId?: string;
+  nodeId?: string;
+  parentNodeId?: string;
+  eventLogPath?: string;
+  executionContext?: ExecutionContextEnvelope;
   nestedActiveCount?: number;
   pendingQuestion?: PendingQuestion;
   client?: RpcProcess;
@@ -440,6 +471,9 @@ export interface DelegateDetails {
   usage?: UsageStats;
   model?: string;
   thinkingLevel?: string;
+  requestedModel?: string;
+  requestedThinking?: string;
+  skills?: string[];
   error?: string;
   finalOutput?: string;
   events: RpcEventSummary[];

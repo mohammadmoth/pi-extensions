@@ -15,6 +15,15 @@ const MANAGEMENT_TOOLS = [
   "list_agents",
 ];
 
+// Terminal result tools are scoped to the workflow phase that registered them.
+// Passing one to a nested agent makes the child try to reconstruct a provider
+// that intentionally does not register the tool outside that direct phase.
+const NON_INHERITABLE_TOOL_NAMES = new Set(["workflow_phase_result"]);
+
+function isInheritableTool(name: string): boolean {
+  return !isSubagentsTool(name) && !NON_INHERITABLE_TOOL_NAMES.has(name);
+}
+
 export function isSubagentsTool(name: string): boolean {
   return (COLLABORATION_TOOL_NAMES as readonly string[]).includes(name);
 }
@@ -33,7 +42,7 @@ export function collaborationToolsForRole(
 export function childToolsForSpawn(state: SubagentRuntimeState): string[] {
   const activeTools = state.pi.getActiveTools();
   // getActiveTools() is authoritative, including an explicitly empty list.
-  const inherited = activeTools.filter((name) => !isSubagentsTool(name));
+  const inherited = activeTools.filter(isInheritableTool);
   const controls = collaborationToolsForRole(state, state.currentDepth + 1);
   return unique([...inherited, ...controls]);
 }
@@ -44,7 +53,7 @@ export function applyRoleActiveTools(state: SubagentRuntimeState): void {
   if (state.isChild) {
     const provided = process.env.PI_SUBAGENT_ACTIVE_TOOLS !== undefined;
     const inherited = parseToolListEnv(process.env.PI_SUBAGENT_ACTIVE_TOOLS).filter(
-      (name) => !isSubagentsTool(name),
+      isInheritableTool,
     );
     const requested = provided ? inherited : DEFAULT_CHILD_TOOLS;
     if (provided) {
@@ -87,7 +96,7 @@ export function extensionSourcesForSpawn(
   state: SubagentRuntimeState,
 ): SpawnToolSources {
   const active = new Set(
-    state.pi.getActiveTools().filter((name) => !isSubagentsTool(name)),
+    state.pi.getActiveTools().filter(isInheritableTool),
   );
   const seen = new Set<string>();
   const paths: string[] = [];

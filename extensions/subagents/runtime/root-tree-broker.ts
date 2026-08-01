@@ -1618,6 +1618,7 @@ class BrokerServer {
   private async unloadSafely(
     target: BrokerAgent,
     signal?: AbortSignal,
+    forFollowupReconfiguration = false,
   ): Promise<void> {
     const controller = this.registry.identity(target.controllerPath);
     // Reserve the unload before destructive controller I/O. This blocks a
@@ -1626,7 +1627,7 @@ class BrokerServer {
     const effect = this.registry.beginControllerEffect(
       controller,
       target.path,
-      "unload",
+      forFollowupReconfiguration ? "reconfigure" : "unload",
       target.connectionGeneration,
     );
     try {
@@ -2140,25 +2141,31 @@ class BrokerServer {
       throw new Error(
         `Agent ${target.path} completion outbox is full; pending final answers must be accepted before another turn`,
       );
-    const controller = this.registry.identity(target.controllerPath);
-    const effect = this.registry.beginControllerEffect(
-      controller,
-      target.path,
-      "activate",
+    const task = [...batch].reverse().find((item) => item.triggerTurn);
+    const preparation = await this.dispatchToController(
+      target,
+      {
+        op: "prepare_followup",
+        payload: { targetId: target.id, targetPath: target.path, task: task?.message },
+      },
+      signal,
     );
+    if (preparation?.reconfigure === true) {
+      await this.unloadSafely(target, signal, true);
+      const unloaded = this.registry.get(target.path);
+      if (!unloaded) throw new Error(`Agent ${target.path} disappeared during follow-up reconfiguration`);
+      await this.reload(unloaded, signal, typeof preparation.token === "string" ? preparation.token : undefined);
+      const reloaded = this.registry.get(target.path);
+      if (!reloaded?.resident || !reloaded.registered)
+        throw new Error(`Agent ${target.path} did not reload for follow-up reconfiguration`);
+      target = reloaded;
+    }
+    const controller = this.registry.identity(target.controllerPath);
+    const effect = this.registry.beginControllerEffect(controller, target.path, "activate");
     let committed = false;
     try {
-      await this.dispatchToController(
-        target,
-        {
-          op: "prepare_followup",
-          payload: { targetId: target.id, targetPath: target.path },
-        },
-        signal,
-      );
       const activated = this.registry.commitControllerEffect(effect);
       committed = true;
-      const task = [...batch].reverse().find((item) => item.triggerTurn);
       this.registry.updateController(
         controller,
         target.path,
@@ -2696,6 +2703,7 @@ class BrokerServer {
   private async reload(
     target: BrokerAgent,
     signal?: AbortSignal,
+    reconfigureToken?: string,
   ): Promise<void> {
     const staleConnection = this.connections.get(target.path);
     if (staleConnection && !staleConnection.closed) {
@@ -2752,6 +2760,7 @@ class BrokerServer {
           payload: {
             targetId: target.id,
             targetPath: target.path,
+            reconfigureToken,
             broker: { socketPath: this.socketPath, capability, generation },
           },
         },

@@ -1,8 +1,11 @@
 description: "Four-phase engineering workflow: Plan → Execute → Verify end-to-end → Review; review findings loop back to Execute."
 maxTransitions: 16
+defaults:
+  thinking: medium
 phases:
   - id: plan
     thinking: xhigh
+    # Omit skills for deterministic automatic selection from trusted metadata.
     output:
       type: text
       description: "Final output must be an XML implementation plan."
@@ -152,6 +155,8 @@ phases:
 
   - id: review
     thinking: high
+    # Explicit empty is a supported restriction when a phase must load no Skills.
+    skills: []
     output:
       type: structured
       status:
